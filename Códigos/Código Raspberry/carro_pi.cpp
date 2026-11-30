@@ -17,6 +17,14 @@
  *   ./carro_pi --bus /dev/i2c-N   usar otro bus I2C
  *
  * Teclas: flechas = mover, Enter = elegir, Esc = volver, q = salir (envia STOP)
+ *        m = tomar medicion (solo en la pantalla de calibracion)
+ *
+ * Calibracion del sensor de color (SETTINGS > Calibrar sensor de color):
+ *   La Pi solo guia al usuario y envia CMD_CAL_REINICIAR / CMD_CAL_MEDIR. La
+ *   medicion, las referencias y la grabacion en flash las hace el STM32. Pasos:
+ *   NEGRO, BLANCO, AZUL, ROJO, VERDE (cal_color_paso() en protocolo.h); en
+ *   EST_CALIBRACION el campo ST_COLOR dice que color toca medir y la bandera
+ *   BAN_CAL_MIDIENDO indica que el STM32 esta promediando las muestras.
  *
  * Diseno: un solo hilo. Cada 20 ms se lee la trama de estado, se envian los
  * comandos pendientes y, si no se envio nada en 100 ms, un HEARTBEAT. Si la
@@ -68,6 +76,10 @@ constexpr uint64_t    T_ESC_MS          = 30;   /* espera para distinguir Esc de
 constexpr int         PUB_IGUALES_MAX   = 5;    /* PUB_CNT congelado 5 lecturas -> degradado */
 constexpr std::size_t COLA_MAX          = 8;    /* comandos en espera                        */
 constexpr uint64_t    PERIODO_DIBUJO_MS = 100;  /* refresco de pantalla                      */
+constexpr uint64_t    T_CAL_MOVER_MS    = 1000; /* calibracion: tras cambiar de paso, tiempo
+                                                   minimo antes de aceptar otra medicion, para
+                                                   que un Enter o una m de mas no mida el
+                                                   color siguiente sin mover el sensor       */
 
 const char* const MSG_ERR_MOVIMIENTO =
     "ERROR: no se puede configurar con el carro en movimiento. Presione STOP primero.";
@@ -77,12 +89,34 @@ const char* const MSG_ERR_MOVIMIENTO =
 #define VERDE_T "\033[32m"
 #define AMAR_T  "\033[33m"
 #define ROJO_T  "\033[31m"
+#define AZUL_T  "\033[34m"
 #define NEGR_T  "\033[1m"
 #define NORM_T  "\033[0m"
 
 void escribirStdout(const std::string& s)
 {
     if (::write(STDOUT_FILENO, s.data(), s.size()) < 0) { }
+}
+
+/* Indice 0..CAL_PASOS-1 del paso de calibracion que corresponde a un color
+ * (el STM32 lo publica en ST_COLOR mientras esta en EST_CALIBRACION); -1 si no es un paso */
+int calPaso(uint8_t color)
+{
+    for (unsigned k = 0; k < CAL_PASOS; k++)
+        if (cal_color_paso(static_cast<uint8_t>(k)) == color) return static_cast<int>(k);
+    return -1;
+}
+
+/* Color de terminal para escribir el nombre de un color */
+const char* colorTerm(uint8_t c)
+{
+    switch (c) {
+    case COLOR_ROJO:   return ROJO_T;
+    case COLOR_VERDE:  return VERDE_T;
+    case COLOR_AZUL:   return AZUL_T;
+    case COLOR_BLANCO: return NEGR_T;
+    default:           return "";
+    }
 }
 
 /* ============================================================================
@@ -224,6 +258,7 @@ public:
     void pedirStart();
     void pedirStop();
     void pedirConfig(uint8_t cmd);
+    void pedirCalibracion(uint8_t cmd);  /* CMD_CAL_REINICIAR o CMD_CAL_MEDIR */
     void enviarStopAlSalir();
 
     /* Consultas para la pantalla */
@@ -237,6 +272,9 @@ private:
     uint8_t seqSiguiente();
     void encolar(uint8_t cmd);
     void quitarDeCola(uint8_t cmd);
+    bool enCurso(uint8_t cmd) const;    /* esperando confirmacion o en la cola */
+    void avisarPasoCal(const char* prefijo, uint8_t color);
+    void avisosCalibracion(const estado_t& antes, const estado_t& e);
     void registrarError(uint64_t now, const char* causa)
     {
         tUltErr_ = now;
@@ -272,6 +310,7 @@ private:
     uint8_t  cfgBifDeseada_ = 0;
     bool     configReenviar_ = false;
     bool     startBloqueado_ = false;   /* START elegido: no se puede repetir hasta STOP */
+    uint64_t tCalPaso_ = 0;             /* cuando cambio el paso de calibracion        */
 };
 
 uint8_t Enlace::seqSiguiente()
@@ -290,6 +329,57 @@ void Enlace::encolar(uint8_t cmd)
 void Enlace::quitarDeCola(uint8_t cmd)
 {
     cola_.erase(std::remove(cola_.begin(), cola_.end(), cmd), cola_.end());
+}
+
+bool Enlace::enCurso(uint8_t cmd) const
+{
+    return (pendActivo_ && pendCmd_ == cmd) ||
+           std::find(cola_.begin(), cola_.end(), cmd) != cola_.end();
+}
+
+/* "<prefijo> Paso k/5: coloque el sensor sobre <COLOR> ..." */
+void Enlace::avisarPasoCal(const char* prefijo, uint8_t color)
+{
+    msg_.poner(false, "%sPaso %d/%u: coloque el sensor sobre %s y elija \"Tomar medicion\" (o m).",
+               prefijo, calPaso(color) + 1, static_cast<unsigned>(CAL_PASOS), color_nombre(color));
+}
+
+/* Avisos al usuario segun como cambio la calibracion entre dos tramas de estado.
+ * El STM32 no publica el resultado de cada medicion: se deduce del paso (ST_COLOR)
+ * y de la bandera BAN_CAL_MIDIENDO. */
+void Enlace::avisosCalibracion(const estado_t& a, const estado_t& e)
+{
+    const bool calA = a.estado == EST_CALIBRACION;
+    const bool calE = e.estado == EST_CALIBRACION;
+    if (calE && (!calA || a.color != e.color)) tCalPaso_ = reloj::ahoraMs();
+
+    if (!calA && calE) {                         /* empezo (por la Pi, por el Monitor Serie o al encender) */
+        avisarPasoCal("Calibracion iniciada. ", e.color);
+    } else if (calA && e.estado == EST_IDLE) {   /* el STM32 termino los 5 pasos */
+        msg_.poner(false, "Calibracion completa: el STM32 la guarda en su flash y ya clasifica "
+                          "ROJO, VERDE y AZUL con ella.");
+    } else if (calA && calE) {
+        const int pa = calPaso(a.color), pe = calPaso(e.color);
+        const bool midiendoA = (a.banderas & BAN_CAL_MIDIENDO) != 0;
+        const bool midiendoE = (e.banderas & BAN_CAL_MIDIENDO) != 0;
+        if (pe == pa + 1) {                      /* paso anterior medido y guardado */
+            char pre[48];
+            std::snprintf(pre, sizeof pre, "%s medido. ", color_nombre(a.color));
+            avisarPasoCal(pre, e.color);
+        } else if (pe == 0 && pa > 0) {
+            avisarPasoCal("Calibracion reiniciada. ", e.color);
+        } else if (pe == pa && midiendoA && !midiendoE) {   /* termino de medir pero no avanzo */
+            if (e.banderas & BAN_SENSOR_COLOR_FALLA)
+                msg_.poner(true, "ERROR: medicion cancelada, el sensor de color no responde. "
+                                 "Revise el sensor y vuelva a medir %s.", color_nombre(e.color));
+            else if (e.color == COLOR_BLANCO)
+                msg_.poner(true, "ERROR: el BLANCO salio igual o mas oscuro que el NEGRO. "
+                                 "Revise que el sensor este sobre el blanco y vuelva a medir.");
+            else
+                msg_.poner(true, "ERROR: la medicion de %s no se completo; vuelva a medir.",
+                           color_nombre(e.color));
+        }
+    }
 }
 
 void Enlace::enviarPendiente(uint64_t now)
@@ -341,6 +431,18 @@ void Enlace::comandoConfirmado(uint8_t res)
         } else {
             msg_.poner(true, "ERROR: configuracion rechazada (%s).", resultado_nombre(res));
         }
+    } else if (c == CMD_CAL_REINICIAR) {
+        if (res == RES_OK)
+            avisarPasoCal("Calibracion iniciada desde NEGRO. ", st_.color);
+        else
+            msg_.poner(true, "ERROR: el STM32 no pudo iniciar la calibracion (el carro debe estar "
+                             "detenido y el sensor de color debe responder).");
+    } else if (c == CMD_CAL_MEDIR) {
+        if (res == RES_OK)
+            msg_.poner(false, "Midiendo %s... no mueva el sensor.", color_nombre(st_.color));
+        else
+            msg_.poner(true, "ERROR: el STM32 no tomo la medicion (no esta calibrando, ya estaba "
+                             "midiendo o el sensor de color no responde).");
     }
 }
 
@@ -365,6 +467,8 @@ void Enlace::procesarEstado(const estado_t& e, uint64_t now)
             msg_.poner(true, "AVISO: se detecto un reinicio del STM32; se reenvia la configuracion.");
             configReenviar_ = true;
             startBloqueado_ = false;
+        } else {
+            avisosCalibracion(st_, e);
         }
     }
 
@@ -381,13 +485,18 @@ void Enlace::procesarEstado(const estado_t& e, uint64_t now)
         if (estado_en_movimiento(e.estado)) {
             stopPedido_ = true;
             msg_.poner(true, "AVISO: el carro ya se movia al conectar; se envia STOP por seguridad.");
+        } else if (e.estado == EST_CALIBRACION) {
+            avisarPasoCal("El STM32 esta calibrando el sensor de color. ", e.color);
         } else {
             msg_.poner(false, "Comunicacion establecida con el STM32.");
         }
     }
 
-    /* Reenviar la configuracion si el STM32 no la tiene (solo en IDLE) */
-    if (configReenviar_ && e.estado == EST_IDLE && !pendActivo_ && cola_.empty()) {
+    /* Reenviar la configuracion si el STM32 no la tiene (en IDLE o calibrando: el STM32
+     * acepta configuracion en los dos; asi, si arranca sin calibracion guardada, al
+     * terminar de calibrar ya tiene colores y bifurcacion y START funciona) */
+    if (configReenviar_ && (e.estado == EST_IDLE || e.estado == EST_CALIBRACION) &&
+        !pendActivo_ && cola_.empty()) {
         if (e.cfg_color != cfgColorDeseada_) encolar(cfgColorDeseada_);
         if (e.cfg_bif != cfgBifDeseada_)     encolar(cfgBifDeseada_);
         configReenviar_ = false;
@@ -461,6 +570,9 @@ void Enlace::pedirStart()
         msg_.poner(true, "ERROR: version de firmware incompatible; START bloqueado.");
     } else if (nivel(now) == 0) {
         msg_.poner(true, "ERROR: sin comunicacion con el STM32; no se puede enviar START.");
+    } else if (st_.estado == EST_CALIBRACION) {
+        msg_.poner(true, "ERROR: el sensor de color se esta calibrando; termine la calibracion "
+                         "(SETTINGS > Calibrar sensor de color) antes de START.");
     } else {
         startBloqueado_ = true;
         encolar(CMD_START);
@@ -482,12 +594,45 @@ void Enlace::pedirConfig(uint8_t cmd)
         msg_.poner(true, "ERROR: sin comunicacion con el STM32; no se envio la configuracion.");
     } else if (estado_en_movimiento(st_.estado) || (startBloqueado_ && st_.estado == EST_IDLE)) {
         msg_.poner(true, "%s", MSG_ERR_MOVIMIENTO);      /* no se envia nada al STM32 */
-    } else if (st_.estado != EST_IDLE) {
+    } else if (st_.estado != EST_IDLE && st_.estado != EST_CALIBRACION) {
         msg_.poner(true, "ERROR: el carro esta en %s. Presione STOP para volver a IDLE.",
                    estado_nombre(st_.estado));
     } else {
         encolar(cmd);
         msg_.poner(false, "Enviando configuracion %s (0x%02X)...", cmd_nombre(cmd), cmd);
+    }
+}
+
+void Enlace::pedirCalibracion(uint8_t cmd)
+{
+    const uint64_t now = reloj::ahoraMs();
+    const bool calibrando = st_.estado == EST_CALIBRACION;
+
+    if (nivel(now) == 0) {
+        msg_.poner(true, "ERROR: sin comunicacion con el STM32; no se puede calibrar.");
+    } else if (estado_en_movimiento(st_.estado) || (startBloqueado_ && st_.estado == EST_IDLE)) {
+        msg_.poner(true, "%s", MSG_ERR_MOVIMIENTO);      /* no se envia nada al STM32 */
+    } else if (!calibrando && st_.estado != EST_IDLE) {
+        msg_.poner(true, "ERROR: el carro esta en %s. Presione STOP para volver a IDLE.",
+                   estado_nombre(st_.estado));
+    } else if (st_.banderas & BAN_SENSOR_COLOR_FALLA) {
+        msg_.poner(true, "ERROR: el sensor de color no responde; revise sus conexiones antes de calibrar.");
+    } else if (cmd == CMD_CAL_MEDIR && !calibrando) {
+        msg_.poner(true, "ERROR: primero elija \"Iniciar calibracion\".");
+    } else if (cmd == CMD_CAL_MEDIR && ((st_.banderas & BAN_CAL_MIDIENDO) || enCurso(CMD_CAL_MEDIR))) {
+        msg_.poner(false, "Ya se esta midiendo %s: espere y no mueva el sensor.", color_nombre(st_.color));
+    } else if (cmd == CMD_CAL_MEDIR && now - tCalPaso_ < T_CAL_MOVER_MS) {
+        msg_.poner(true, "Espere: primero coloque el sensor sobre %s y luego elija \"Tomar medicion\".",
+                   color_nombre(st_.color));
+    } else if (enCurso(cmd)) {
+        /* ya enviado, esperando la confirmacion: no repetir */
+    } else {
+        encolar(cmd);
+        if (cmd == CMD_CAL_MEDIR)
+            msg_.poner(false, "Enviando orden de medir %s...", color_nombre(st_.color));
+        else
+            msg_.poner(false, "Enviando %s...", calibrando ? "reinicio de la calibracion"
+                                                           : "inicio de la calibracion");
     }
 }
 
@@ -541,7 +686,7 @@ private:
     bool    modificada_ = false;
 };
 
-enum class Tecla { Nada, Arriba, Abajo, Enter, Esc, Salir };
+enum class Tecla { Nada, Arriba, Abajo, Enter, Esc, Salir, Medir };
 
 class Teclado {
 public:
@@ -583,6 +728,7 @@ public:
         if (c == 'q' || c == 'Q')   return Tecla::Salir;
         if (c == 'w' || c == 'W')   return Tecla::Arriba;     /* alternativa si la terminal falla */
         if (c == 's' || c == 'S')   return Tecla::Abajo;
+        if (c == 'm' || c == 'M')   return Tecla::Medir;      /* atajo de "Tomar medicion" */
         return Tecla::Nada;
     }
 
@@ -606,11 +752,15 @@ public:
     Interfaz(Enlace& enlace, Mensajes& msg) : enlace_(enlace), msg_(msg) {}
 
     void manejarTecla(Tecla k);
+    void seguirEstado();                /* llamar despues de cada Enlace::tick() */
     void dibujar(uint64_t now);
     bool quiereSalir() const { return salir_; }
 
 private:
-    enum class Pantalla { Principal, Settings, Bifurcacion, ColRojo, ColVerde, ColConfirmar };
+    enum class Pantalla { Principal, Settings, Bifurcacion, ColRojo, ColVerde, ColConfirmar,
+                          Calibracion };
+
+    void dibujarCalibracion(const estado_t& e, const char* avisoCfg);
 
     uint8_t accRestanteVerde(int i) const;                 /* las 2 acciones que no tiene el rojo */
     uint8_t accAzul() const { return static_cast<uint8_t>(6u - accRojo_ - accVerde_); }  /* 1+2+3 = 6 */
@@ -631,6 +781,7 @@ private:
     int      sel_ = 0;
     uint8_t  accRojo_ = ACC_FRENAR;
     uint8_t  accVerde_ = ACC_RETROCEDER;
+    uint8_t  estadoAnt_ = 0xFF;         /* para detectar entrada/salida de EST_CALIBRACION */
     bool     salir_ = false;
     std::string buf_;
 };
@@ -651,13 +802,38 @@ int Interfaz::nOpciones() const
 {
     switch (pantalla_) {
     case Pantalla::Principal:    return 3;
-    case Pantalla::Settings:     return 2;
+    case Pantalla::Settings:     return 3;
     case Pantalla::Bifurcacion:  return 3;
     case Pantalla::ColRojo:      return 3;
     case Pantalla::ColVerde:     return 2;
     case Pantalla::ColConfirmar: return 2;
+    case Pantalla::Calibracion:  return 2;   /* calibrando: Medir/Reiniciar; si no: Iniciar/Volver */
     }
     return 1;
+}
+
+/* Sigue los cambios de estado del STM32 para la pantalla de calibracion:
+ *  - si el STM32 entra a EST_CALIBRACION (por la Pi, por el Monitor Serie o porque
+ *    encendio sin calibracion guardada), se muestra la pantalla de calibracion con
+ *    "Tomar medicion" seleccionado;
+ *  - al terminar, la seleccion pasa a "Volver", para que un Enter de mas no
+ *    reinicie la calibracion recien hecha. */
+void Interfaz::seguirEstado()
+{
+    if (!enlace_.sincronizado()) return;
+    const uint8_t est = enlace_.estado().estado;
+    if (est == estadoAnt_) return;
+    const bool calAhora = est == EST_CALIBRACION;
+    const bool calAntes = estadoAnt_ == EST_CALIBRACION;
+    estadoAnt_ = est;
+
+    if (calAhora && !calAntes) {
+        irA(Pantalla::Calibracion, 0);
+        msg_.pedirRedibujo();
+    } else if (!calAhora && calAntes && pantalla_ == Pantalla::Calibracion) {
+        sel_ = 1;
+        msg_.pedirRedibujo();
+    }
 }
 
 void Interfaz::manejarTecla(Tecla k)
@@ -668,9 +844,14 @@ void Interfaz::manejarTecla(Tecla k)
     case Tecla::Abajo:  sel_ = (sel_ + 1) % n;     return;
     case Tecla::Salir:  salir_ = true;             return;
 
+    case Tecla::Medir:
+        if (pantalla_ == Pantalla::Calibracion) enlace_.pedirCalibracion(CMD_CAL_MEDIR);
+        return;
+
     case Tecla::Esc:
         switch (pantalla_) {
         case Pantalla::Settings:     irA(Pantalla::Principal, 1); break;
+        case Pantalla::Calibracion:  irA(Pantalla::Settings, 2); break;
         case Pantalla::Bifurcacion:  irA(Pantalla::Settings, 0); break;
         case Pantalla::ColRojo:      irA(Pantalla::Settings, 1); break;
         case Pantalla::ColVerde:     irA(Pantalla::ColRojo, accRojo_ - 1); break;
@@ -687,8 +868,18 @@ void Interfaz::manejarTecla(Tecla k)
             else                enlace_.pedirStop();
             break;
         case Pantalla::Settings:
-            if (sel_ == 0) irA(Pantalla::Bifurcacion, 0);
-            else           irA(Pantalla::ColRojo, 0);
+            if (sel_ == 0)      irA(Pantalla::Bifurcacion, 0);
+            else if (sel_ == 1) irA(Pantalla::ColRojo, 0);
+            else                irA(Pantalla::Calibracion, 0);
+            break;
+        case Pantalla::Calibracion:
+            if (enlace_.estado().estado == EST_CALIBRACION) {
+                enlace_.pedirCalibracion(sel_ == 0 ? CMD_CAL_MEDIR : CMD_CAL_REINICIAR);
+            } else if (sel_ == 0) {
+                enlace_.pedirCalibracion(CMD_CAL_REINICIAR);   /* empieza desde NEGRO */
+            } else {
+                irA(Pantalla::Settings, 2);
+            }
             break;
         case Pantalla::Bifurcacion:
             enlace_.pedirConfig(static_cast<uint8_t>(CMD_BIF_PRIMERO + sel_));
@@ -756,10 +947,17 @@ void Interfaz::dibujar(uint64_t now)
         p("Vista STM32  : %s" FIN, (e.banderas & BAN_COM_PERDIDA)
                                        ? ROJO_T "detuvo el carro por perdida de enlace" NORM_T
                                        : "recibe heartbeats");
-        p("Estado carro : " NEGR_T "%-18s" NORM_T " Color bajo sensor: %s%s%s" FIN,
-          estado_nombre(e.estado), color_nombre(e.color),
-          (e.banderas & BAN_LINEA_PERDIDA) ? "   [linea perdida]" : "",
-          (e.banderas & BAN_SENSOR_COLOR_FALLA) ? ROJO_T "   [sensor de color en falla]" NORM_T : "");
+        if (e.estado == EST_CALIBRACION)         /* aqui ST_COLOR es el color que toca medir */
+            p("Estado carro : " NEGR_T "%-18s" NORM_T " Paso %d/%u: medir %s%s" NORM_T "%s%s" FIN,
+              estado_nombre(e.estado), calPaso(e.color) + 1, static_cast<unsigned>(CAL_PASOS),
+              colorTerm(e.color), color_nombre(e.color),
+              (e.banderas & BAN_CAL_MIDIENDO) ? AMAR_T "   [midiendo...]" NORM_T : "",
+              (e.banderas & BAN_SENSOR_COLOR_FALLA) ? ROJO_T "   [sensor de color en falla]" NORM_T : "");
+        else
+            p("Estado carro : " NEGR_T "%-18s" NORM_T " Color bajo sensor: %s%s%s" FIN,
+              estado_nombre(e.estado), color_nombre(e.color),
+              (e.banderas & BAN_LINEA_PERDIDA) ? "   [linea perdida]" : "",
+              (e.banderas & BAN_SENSOR_COLOR_FALLA) ? ROJO_T "   [sensor de color en falla]" NORM_T : "");
         p("Conteo       : Rojo %5u    Verde %5u    Azul %5u" FIN,
           static_cast<unsigned>(e.cuenta_r), static_cast<unsigned>(e.cuenta_g),
           static_cast<unsigned>(e.cuenta_b));
@@ -789,6 +987,11 @@ void Interfaz::dibujar(uint64_t now)
         p(NEGR_T "SETTINGS" NORM_T "%s" FIN, avisoCfg);
         opcion(0, "Configurar bifurcaciones");
         opcion(1, "Configurar colores");
+        opcion(2, "Calibrar sensor de color",
+               e.estado == EST_CALIBRACION ? AMAR_T "   (en curso)" NORM_T : nullptr);
+        break;
+    case Pantalla::Calibracion:
+        dibujarCalibracion(e, avisoCfg);
         break;
     case Pantalla::Bifurcacion:
         p(NEGR_T "SETTINGS > Configurar bifurcaciones" NORM_T "%s" FIN, avisoCfg);
@@ -822,9 +1025,61 @@ void Interfaz::dibujar(uint64_t now)
 
     p("----------------------------------------------------------------------" FIN);
     p("%s%s" NORM_T FIN, msg_.esError() ? ROJO_T : VERDE_T, msg_.texto().c_str());
-    p("Flechas: mover   Enter: elegir   Esc: volver   q: salir (envia STOP)" FIN);
+    p("Flechas: mover   Enter: elegir   Esc: volver   q: salir (envia STOP)%s" FIN,
+      pantalla_ == Pantalla::Calibracion ? "   m: medir" : "");
     p("\033[J");
     escribirStdout(buf_);
+}
+
+void Interfaz::dibujarCalibracion(const estado_t& e, const char* avisoCfg)
+{
+    p(NEGR_T "SETTINGS > Calibrar sensor de color" NORM_T "%s" FIN, avisoCfg);
+    const bool calibrando = e.estado == EST_CALIBRACION;
+    const int  paso = calibrando ? calPaso(e.color) : -1;
+
+    /* Avance:  [ok] NEGRO  [ok] BLANCO  [>>] AZUL  [  ] ROJO  [  ] VERDE */
+    std::string fila = "    ";
+    for (unsigned k = 0; k < CAL_PASOS; k++) {
+        const uint8_t c = cal_color_paso(static_cast<uint8_t>(k));
+        const int ik = static_cast<int>(k);
+        const char* marca = !calibrando ? ""
+                          : ik < paso   ? VERDE_T "[ok] " NORM_T
+                          : ik == paso  ? AMAR_T "[>>] " NORM_T
+                                        : "[  ] ";
+        fila += marca;
+        fila += colorTerm(c);
+        fila += color_nombre(c);
+        fila += NORM_T;
+        if (k + 1 < CAL_PASOS) fila += calibrando ? "   " : " -> ";
+    }
+    p("%s" FIN, fila.c_str());
+
+    if (calibrando) {
+        p(FIN);
+        p("    Paso %d/%u: coloque el sensor sobre " NEGR_T "%s%s" NORM_T
+          ", quieto y a la misma altura que en la pista." FIN,
+          paso + 1, static_cast<unsigned>(CAL_PASOS), colorTerm(e.color), color_nombre(e.color));
+        if (e.banderas & BAN_CAL_MIDIENDO)
+            p(AMAR_T "    MIDIENDO... no mueva el sensor." NORM_T FIN);
+        else
+            p("    Despues elija \"Tomar medicion\" (o presione m)." FIN);
+        p(FIN);
+        opcion(0, "Tomar medicion");
+        opcion(1, "Reiniciar desde NEGRO");
+        p(FIN);
+        p("    START queda bloqueado hasta terminar los %u pasos. Para salir sin terminar," FIN,
+          static_cast<unsigned>(CAL_PASOS));
+        p("    reinicie el STM32: vuelve a cargar la calibracion guardada (si habia una)." FIN);
+    } else {
+        p(FIN);
+        p("    Se mide una referencia de cada color, en ese orden. NEGRO y BLANCO son las" FIN);
+        p("    referencias de \"sin color\"; AZUL, ROJO y VERDE, los segmentos de la pista." FIN);
+        p("    Use los mismos materiales y la misma luz que en la pista." FIN);
+        p("    El STM32 guarda la calibracion en su flash: sirve para los siguientes encendidos." FIN);
+        p(FIN);
+        opcion(0, "Iniciar calibracion");
+        opcion(1, "Volver");
+    }
 }
 
 /* ============================================================================
@@ -861,6 +1116,7 @@ public:
             }
             if (now >= proxTick) {
                 enlace_.tick(now);
+                interfaz_.seguirEstado();
                 proxTick += PERIODO_TICK_MS;
                 if (proxTick <= now) proxTick = now + PERIODO_TICK_MS;
             }
@@ -920,3 +1176,4 @@ int main(int argc, char** argv)
     }
     return app.ejecutar();
 }
+
