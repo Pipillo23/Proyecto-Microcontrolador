@@ -4,7 +4,11 @@
  * Este MISMO archivo se usa en la Raspberry Pi y en el STM32. Si cambias un
  * codigo aqui, copia el archivo a los dos proyectos.
  *
- * Protocolo v0x02: reduccion de SPEC-I2C-01 v1.3 a lo que pide "Diseno Interfaz".
+ * Protocolo v0x03: reduccion de SPEC-I2C-01 v1.3 a lo que pide "Diseno Interfaz".
+ *   v0x03 agrega la calibracion del sensor de color: estado EST_CALIBRACION,
+ *   comandos CMD_CAL_MEDIR / CMD_CAL_REINICIAR, bandera BAN_CAL_MIDIENDO,
+ *   colores COLOR_NEGRO / COLOR_BLANCO y el orden de los pasos (cal_color_paso).
+ *   La trama sigue teniendo 4 bytes (comando) y 17 bytes (estado).
  *   - Trama de COMANDO (Pi -> STM32): largo fijo de 4 bytes.
  *     Cada configuracion posible tiene su propio codigo, por eso no hay payload.
  *   - Trama de ESTADO (STM32 -> Pi): largo fijo de 17 bytes, la Pi la lee
@@ -25,7 +29,7 @@
 /* --------------------------------------------------------------------------
  * Parametros generales
  * ------------------------------------------------------------------------*/
-#define PROTO_VERSION          0x02u   /* viaja en la trama de estado */
+#define PROTO_VERSION          0x03u   /* viaja en la trama de estado */
 #define I2C_DIR_STM32          0x42u   /* direccion de 7 bits del STM32 */
 
 #define T_HEARTBEAT_MS         100u    /* la Pi envia algo al menos cada 100 ms */
@@ -66,6 +70,10 @@
 #define CMD_BIF_PRIMERO        CMD_BIF_SENSADO
 #define CMD_BIF_ULTIMO         CMD_BIF_DERECHA
 
+/* Calibracion del sensor de color (v0x03). Solo se aceptan en IDLE o EST_CALIBRACION. */
+#define CMD_CAL_MEDIR          0x50u   /* tomar la medicion del paso actual de la calibracion */
+#define CMD_CAL_REINICIAR      0x51u   /* empezar la calibracion de nuevo desde NEGRO          */
+
 /* ==========================================================================
  * 2) TRAMA DE ESTADO  (STM32 -> Pi), siempre 17 bytes
  * ========================================================================*/
@@ -91,6 +99,8 @@
 #define EST_ACT_REVERSA        0x03u  /* accion: retroceso 3 s, luego vuelve a RUN   */
 #define EST_BIFURCACION        0x04u  /* resolviendo una bifurcacion                 */
 #define EST_FALLA_COM          0x05u  /* detenido por perdida de enlace; requiere STOP */
+#define EST_CALIBRACION        0x06u  /* detenido, calibrando el sensor de color; ST_COLOR
+                                         dice que color hay que poner bajo el sensor  */
 
 /* Resultados del ultimo comando */
 #define RES_OK                 0x00u
@@ -102,12 +112,15 @@
 #define BAN_COM_PERDIDA        0x01u  /* el STM32 paro por falta de comandos (se borra con START) */
 #define BAN_LINEA_PERDIDA      0x02u  /* la linea no se ve en este momento           */
 #define BAN_SENSOR_COLOR_FALLA 0x04u  /* el sensor de color no responde              */
+#define BAN_CAL_MIDIENDO       0x08u  /* calibracion: tomando las muestras del paso actual */
 
 /* Colores */
 #define COLOR_NINGUNO          0x00u
 #define COLOR_ROJO             0x01u
 #define COLOR_VERDE            0x02u
 #define COLOR_AZUL             0x03u
+#define COLOR_NEGRO            0x04u   /* solo como referencia de la calibracion */
+#define COLOR_BLANCO           0x05u   /* solo como referencia de la calibracion */
 #define COLOR_INDETERMINADO    0xFFu
 
 /* Acciones */
@@ -164,6 +177,16 @@ static inline uint16_t color_normalizar(uint16_t canal, uint16_t clear)
     if (clear == 0u) return 0u;
     uint32_t n = (uint32_t)canal * NORM_ESCALA / clear;
     return (uint16_t)(n > 0xFFFFu ? 0xFFFFu : n);
+}
+
+/* Calibracion: pasos en orden (el STM32 pide un color por paso) */
+#define CAL_PASOS              5u
+static inline uint8_t cal_color_paso(uint8_t paso)
+{
+    static const uint8_t orden[CAL_PASOS] = {
+        COLOR_NEGRO, COLOR_BLANCO, COLOR_AZUL, COLOR_ROJO, COLOR_VERDE
+    };
+    return (paso < CAL_PASOS) ? orden[paso] : COLOR_NINGUNO;
 }
 
 static inline int cmd_es_color(uint8_t c) { return c >= CMD_COL_PRIMERO && c <= CMD_COL_ULTIMO; }
@@ -283,6 +306,8 @@ static inline const char *cmd_nombre(uint8_t c)
     case CMD_BIF_SENSADO:     return "BIF_SENSADO";
     case CMD_BIF_IZQUIERDA:   return "BIF_IZQUIERDA";
     case CMD_BIF_DERECHA:     return "BIF_DERECHA";
+    case CMD_CAL_MEDIR:       return "CAL_MEDIR";
+    case CMD_CAL_REINICIAR:   return "CAL_REINICIAR";
     default:                  return "DESCONOCIDO";
     }
 }
@@ -296,6 +321,7 @@ static inline const char *estado_nombre(uint8_t e)
     case EST_ACT_REVERSA: return "RETROCEDIENDO 3 s";
     case EST_BIFURCACION: return "BIFURCACION";
     case EST_FALLA_COM:   return "FALLA DE ENLACE";
+    case EST_CALIBRACION: return "CALIBRANDO COLOR";
     default:              return "?";
     }
 }
@@ -328,6 +354,8 @@ static inline const char *color_nombre(uint8_t c)
     case COLOR_ROJO:          return "ROJO";
     case COLOR_VERDE:         return "VERDE";
     case COLOR_AZUL:          return "AZUL";
+    case COLOR_NEGRO:         return "NEGRO";
+    case COLOR_BLANCO:        return "BLANCO";
     case COLOR_INDETERMINADO: return "indeterminado";
     default:                  return "?";
     }
