@@ -2,7 +2,7 @@
 //     y no activa el I2C esclavo de la Pi. El sensor de color SÍ funciona, con la
 //     librería Wire normal (solo maestro), igual que en el código original.
 // PONERLO EN 0 PARA LA ENTREGA FINAL.
-#define MODO_SIN_PI 1
+#define MODO_SIN_PI 0
 
 #include <Arduino.h>
 #if MODO_SIN_PI
@@ -43,8 +43,8 @@ const uint8_t  PCT_GIRO = 80;
 // Sensores IR que tienen que ver "línea" a la vez para tomarlo como mancha ancha y no como la cinta
 const uint8_t  N_MANCHA = 4;
 const uint16_t VEL_RAPIDA  = VEL_BASE*1.5;   // velocidad de la acción "cambio de velocidad"
-const unsigned long T_RAPIDO_MS = 3000;       // cuánto dura la velocidad rápida; después vuelve a VEL_BASE
-const uint16_t VEL_REVERSA = 15000;   // velocidad del retroceso de 3 s
+const unsigned long T_RAPIDO_MS = 1000;       // cuánto dura la velocidad rápida; después vuelve a VEL_BASE
+const uint16_t VEL_REVERSA = 14000;   // velocidad del retroceso de 3 s
 
 // --- Acciones por color y bifurcación (se temporizan con TIM3 y TIM4, por interrupción) ---
 // Cada color (R, G, B) tiene una acción según cfg_color (CMD_COL_* de protocolo.h):
