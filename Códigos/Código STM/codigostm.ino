@@ -28,9 +28,28 @@ const int IR_S2 = PB0;
 const int IR_S3 = PB12;
 const int IR_S4 = PB13;
 const int IR_S5 = PA9;
+// 0 = S5 IGNORADO (no funciona bien): el programa hace como si S5 nunca viera la línea
+//     y no le pone interrupción. OJO: sin S5 el carro ve poco la rama derecha de las
+//     bifurcaciones; en SENSADO elige siempre la izquierda. Conviene arreglar S5 y poner 1.
+// 1 = S5 normal, como antes.
+#define USAR_S5 0
 
 // Nivel que entrega el sensor cuando está SOBRE la línea
 const int LINEA = HIGH;
+
+// Sensores "extremos" para SENSADO: S1 a la izquierda, S5 a la derecha.
+// Con USAR_S5 0, S5 nunca ve nada: en SENSADO el carro siempre elige la IZQUIERDA.
+const uint8_t IR_EXT_IZQ = 0x01;
+const uint8_t IR_EXT_DER = 0x10;
+
+// Lectura de S5 para TODA la lógica: con USAR_S5 0 siempre "sin línea"
+inline int leer_s5() {
+#if USAR_S5
+  return digitalRead(IR_S5);
+#else
+  return !LINEA;
+#endif
+}
 
 // --- Velocidades (PWM en IN1 e IN3, 0 a PWM_MAX) ---
 const uint16_t PWM_MAX  = 65535;
@@ -46,6 +65,57 @@ const uint16_t VEL_RAPIDA  = VEL_BASE*1.5;   // velocidad de la acción "cambio 
 const unsigned long T_RAPIDO_MS = 1000;       // cuánto dura la velocidad rápida; después vuelve a VEL_BASE
 const uint16_t VEL_REVERSA = 14000;   // velocidad del retroceso de 3 s
 
+// --- Niveles de velocidad (protocolo v0x05): la Pi elige 1..9 = 60 %..140 % de VEL_BASE ---
+volatile uint8_t vel_nivel = VEL_NIVEL_DEFECTO;
+
+// ============================================================================
+// CONTROL PID DEL SEGUIDOR DE LÍNEA
+// ============================================================================
+// Error e = dónde está la línea bajo la barra de sensores:
+//   S1 = -2000, S2 = -1000, S3 = 0, S4 = +1000, S5 = +2000 (promedio de los que ven línea;
+//   p. ej. S3+S4 = +500). Negativo = línea a la izquierda, positivo = a la derecha.
+//   Ningún sensor: durante T_HUECO_MS se mantiene el último e (la cinta pasa entre dos
+//   sensores); después se toma la línea como perdida hacia el último lado (±E_PERDIDA).
+// Corrección u = Kp*e + Ki*suma(e) + Kd*(cambio de e)   [ver escalas en protocolo.h]
+//   Avanzando: motor izquierdo = v + u, motor derecho = v - u (sin reversa, 0..PWM_MAX).
+//   D se calcula sobre e filtrado y en una ventana de N_DERIV ticks (30 ms): con 5
+//   sensores digitales e cambia a saltos, y la derivada de un solo tick sería un pico.
+//   I con anti-saturación: tope ±I_MAX, se descarga cuando la línea está centrada y no
+//   acumula mientras centra en una curva.
+// CURVAS ("no seguir hasta estar centrado"): si |e| >= E_CURVA (la línea llegó a un
+//   extremo) o se perdió, el carro deja de avanzar y GIRA EN EL LUGAR hacia la línea
+//   (una rueda adelante y la otra atrás, entre VEL_GIRO_MIN y VEL_GIRO_MAX según el PID)
+//   hasta que |e| <= E_CENTRADO (solo S3 ve la línea). Recién ahí sigue avanzando.
+//   En el log: "PID" avanzando, "PID_CENTRA_IZQ"/"PID_CENTRA_DER" girando en el lugar.
+// Kp, Ki y Kd se cambian desde la Pi (CMD_PID_*), y se pueden grabar en la flash.
+// Con el PID desactivado (USAR_PID 0 o CMD_PID_DESACTIVAR) sigue la línea como antes.
+// Las bifurcaciones, el cruce del tape y las manchas se manejan igual que antes.
+#define USAR_PID 1                             // estado al encender (la Pi lo puede cambiar)
+const uint16_t PID_KP_FABRICA = 800;           // 8.00   (centésimas)
+const uint16_t PID_KI_FABRICA = 4;             // 0.004  (milésimas)
+const uint16_t PID_KD_FABRICA = 400;           // 4.00   (centésimas)
+const int32_t  E_PERDIDA   = 2500;             // e cuando se perdió la línea
+const int32_t  E_CURVA     = 1500;             // |e| desde el que gira en el lugar
+const int32_t  E_CENTRADO  = 250;              // |e| para volver a avanzar (solo S3)
+const unsigned long T_HUECO_MS = 80;           // cinta entre dos sensores: mantener e
+const int32_t  VEL_GIRO_MIN = 14000;           // giro en el lugar: mínimo (motores débiles)
+const int32_t  VEL_GIRO_MAX = 22000;           // giro en el lugar: máximo
+const int32_t  I_MAX        = 150000;          // tope de la suma del término I
+const uint8_t  N_DERIV      = 6;               // ventana de la derivada (6 x 5 ms = 30 ms)
+volatile bool     pid_activo = USAR_PID;
+volatile uint16_t pid_kp = PID_KP_FABRICA, pid_ki = PID_KI_FABRICA, pid_kd = PID_KD_FABRICA;
+volatile bool     pid_toca = false;            // ISR_Tick: toca recalcular (una vez cada 5 ms)
+volatile bool     pid_centrando = false;       // girando en el lugar en una curva
+volatile int32_t  pid_e = 0, pid_u = 0, pid_i = 0, pid_ef = 0;
+int32_t           pid_hist[N_DERIV];
+uint8_t           pid_hi = 0;
+volatile unsigned long pid_t_linea = 0;        // última vez que algún sensor vio la línea
+const char* const ST_PID         = "PID";
+const char* const ST_PID_C_IZQ   = "PID_CENTRA_IZQ";
+const char* const ST_PID_C_DER   = "PID_CENTRA_DER";
+const uint16_t DIR_PID_MAGICO = 0x60;          // flash: Kp, Ki, Kd en 0x61..0x63
+const uint16_t PID_MAGICO     = 0x51D0;
+
 // --- Acciones por color y bifurcación (se temporizan con TIM3 y TIM4, por interrupción) ---
 // Cada color (R, G, B) tiene una acción según cfg_color (CMD_COL_* de protocolo.h):
 //   FRENAR: detenido T_FRENO_MS y sigue solo.   RETROCEDER: reversa T_REVERSA_MS y sigue.
@@ -54,8 +124,30 @@ const uint16_t VEL_REVERSA = 14000;   // velocidad del retroceso de 3 s
 // Monitor Serie. MODO_SIN_PI 0: la manda la Pi (hasta entonces START se rechaza).
 const unsigned long T_FRENO_MS       = 10000;
 const unsigned long T_REVERSA_MS     = 3000;
-const unsigned long T_BIFURCACION_MS = 800;   // tiempo que se prefiere la rama elegida
-const unsigned long T_MARCA_BIF_MS   = 1500;  // SENSADO: el extremo que vio línea en este lapso
+// BIFURCACIONES (pista con un "rombo": la línea se abre en dos ramas en Y y más adelante
+// las dos ramas se vuelven a juntar).
+// Bifurcación = DOS grupos de sensores con línea separados por al menos un sensor sin
+// línea (p. ej. 01010, 10100, 00101, 10010, 11011): la cinta tapa como mucho 2 sensores
+// vecinos, así que dos grupos separados son dos ramas. Funciona aunque el carro entre torcido.
+//   T_CONFIRMA_BIF_MS: las dos ramas se tienen que ver al menos este tiempo (filtra ruido).
+//   Rama elegida: IZQUIERDA/DERECHA fija, o SENSADO = el lado cuyo sensor extremo ve una
+//     rama primero (S1 a la izquierda, S5 a la derecha; sin S5, siempre izquierda). Si
+//     ningún extremo ve nada, va recto entre las ramas ("BIF_ESPERA") como mucho
+//     T_DECIDIR_BIF_MS y después elige izquierda. Los dos a la vez: izquierda.
+//   Siguiendo la rama: solo se mira el grupo de sensores del lado elegido (el de más a la
+//     izquierda o el de más a la derecha) y se ignora la otra rama.
+//   Fin: cuando se ve una sola rama durante T_UNA_RAMA_MS, o a los T_MAX_BIF_MS.
+//   UNIÓN: donde las ramas se vuelven a juntar también se ven dos grupos. Si eso pasa
+//     dentro de T_UNION_MS después de una bifurcación, es la unión: sigue el MISMO lado
+//     que eligió (que es la rama por la que viene), sin decidir de nuevo. Así no se
+//     mete en la otra rama de contramano.
+//   T_REARME_BIF_MS: para detectar otra bifurcación hay que ver una sola rama este tiempo.
+const unsigned long T_CONFIRMA_BIF_MS = 10;
+const unsigned long T_DECIDIR_BIF_MS  = 400;
+const unsigned long T_UNA_RAMA_MS     = 250;
+const unsigned long T_MAX_BIF_MS      = 1500;
+const unsigned long T_REARME_BIF_MS   = 400;
+const unsigned long T_UNION_MS        = 5000;
 const uint8_t CFG_COLOR_PRUEBA = CMD_COL_FRE_RET_VEL;   // R=Frenar G=Retroceder B=Velocidad
 const uint8_t CFG_BIF_PRUEBA   = CMD_BIF_SENSADO;       // los mismos que pone la Pi por defecto
 
@@ -72,12 +164,30 @@ const uint8_t CFG_BIF_PRUEBA   = CMD_BIF_SENSADO;       // los mismos que pone l
 #define PUENTE_COLOR 0
 const unsigned long T_PUENTE_MS = 600;
 const unsigned long T_CENTRO_MS = 300;
-// Recto sobre el tape: mientras el SENSOR DE COLOR ve rojo, verde o azul (cada medición,
-// aunque el color no se cuente por "un color por vuelta") y hasta T_SEGMENTO_MS después,
-// el carro no corrige: va recto, salvo que S3 vea la línea. Así los IR, que pasan por el
-// tape un poco antes, no lo hacen girar al ver el borde del tape. 0 = desactivado.
-#define RECTO_EN_COLOR 1
-const unsigned long T_SEGMENTO_MS = 150;
+// CRUCE DEL TAPE CON EL SENSOR DE COLOR ADELANTE DE LOS IR
+// El sensor de color llega al tape ANTES que los IR. Cuando ve rojo, verde o azul (cada
+// medición, aunque el color no se cuente) se "arma" el cruce: mientras los IR todavía ven la
+// línea negra, el carro la sigue normal (corrige si hace falta). Cuando los IR llegan al tape
+// y ninguno ve línea (00000), el carro va RECTO ("RECTO_TAPE" en el log) hasta que cualquier
+// IR vuelva a ver la línea. Así no depende de la velocidad ni de la distancia entre sensores.
+//   T_ESPERA_TAPE_MS: si los IR no llegan a 00000 en ese tiempo desde la última vez que el
+//     sensor de color vio el color, se desarma (p. ej. el IR ve el tape como línea).
+//     Mientras el carro está frenado o retrocediendo, no corre.
+//   T_MAX_TAPE_MS: como mucho va recto este tiempo; después busca la línea como siempre.
+#define RECTO_EN_TAPE 1
+const unsigned long T_ESPERA_TAPE_MS = 1500;
+const unsigned long T_MAX_TAPE_MS    = 1000;
+volatile uint8_t       tape_fase   = 0;          // 0 nada, 1 armado (color visto), 2 IR sobre el tape
+volatile unsigned long t_tape_armado = 0;        // última vez que el sensor de color vio el color
+volatile unsigned long t_tape_cruce  = 0;        // cuándo los IR llegaron al tape
+volatile bool          tape_cruzado  = false;    // los IR terminaron de cruzar un tape
+// Azul (velocidad): la aceleración NO empieza apenas el sensor de color ve el azul, sino
+// cuando los IR terminaron de cruzar el tape (tape_cruzado), o a los
+// T_MAX_ESPERA_RAPIDO_MS por las dudas.
+const unsigned long T_MAX_ESPERA_RAPIDO_MS  = 2000;
+volatile bool    rapido_pendiente = false;      // azul visto: acelerar al terminar de cruzar el tape
+volatile unsigned long t_rapido_pendiente = 0;
+volatile bool    inicio_rapido = false;         // lo levanta ISR_Tick; loop lo avisa por serial
 volatile unsigned long t_ult_color_visto = 0;   // última medición clasificada como R, G o B
 // Búsqueda de la línea:
 //   - S1 o S5 solos también corrigen (la línea quedó muy a un lado, p. ej. al salir de un tape).
@@ -89,9 +199,21 @@ volatile unsigned long t_sin_linea = 0;         // desde cuándo ningún sensor 
 // 1 = el Monitor muestra cada cambio de los motores con lo que ven los 5 IR (para depurar)
 #define LOG_MOTORES 1
 
-// Retroceso: recto, los dos motores en reversa a VEL_REVERSA durante T_REVERSA_MS.
-// NO sigue la línea: mientras retrocede, ISR_Linea no toca los motores (con los sensores
-// adelante, corregir en reversa era inestable).
+// RETROCESO SIGUIENDO LA LÍNEA (verde = retroceder T_REVERSA_MS).
+// Con los sensores ADELANTE no se puede seguir la línea hacia atrás mirando los sensores:
+// es como empujar un carrito de supermercado desde adelante, cada corrección lo tuerce
+// más (se probó y era inestable). En cambio, el carro DESANDA su propio camino: mientras
+// avanza siguiendo la línea, cada 5 ms (TIM1) guarda en una memoria lo que hacían los
+// motores. Al retroceder, repite esos mismos movimientos al revés y en orden inverso, así
+// que vuelve por el mismo camino por el que vino, que era sobre la línea.
+//   SEGUIR_EN_REVERSA 1 = desandar el camino ("REV_..." en el log).
+//   SEGUIR_EN_REVERSA 0 = retroceso recto a VEL_REVERSA, como antes.
+// Si la memoria se acaba antes de T_REVERSA_MS (p. ej. recién arrancó), sigue recto a VEL_REVERSA.
+#define SEGUIR_EN_REVERSA 1
+const uint16_t N_HIST = 620;                   // 5 ms cada uno: un poco más de 3 s
+int16_t hist_izq[N_HIST], hist_der[N_HIST];    // velocidades guardadas / 2 (con signo: el PID gira en el lugar)
+volatile uint16_t hist_fin = 0;                // próxima posición a escribir
+volatile uint16_t hist_n   = 0;                // cuántas hay guardadas
 
 // Temporizadores de un disparo: TIM3 = fin de la acción, TIM4 = fin de la bifurcación.
 // TIM2 sigue dedicado al PWM. Reloj de 72 MHz / 36000 = 2 kHz (0.5 ms), máximo 32 s.
@@ -288,11 +410,18 @@ uint8_t  cfg_bif   = 0;                         // CMD_BIF_* activo (0 = sin con
 #endif
 
 // --- Acciones y bifurcación (las usan ISR_Linea y las ISR de los temporizadores) ---
-volatile uint16_t vel_avance = VEL_BASE;        // VEL_BASE o VEL_RAPIDA
-volatile int8_t  lado_bif = 0;                  // rama elegida: -1 izquierda, +1 derecha
-volatile bool    bif_armada = true;             // false hasta que los extremos dejan de ver línea
-volatile int8_t  ultimo_extremo = 0;            // SENSADO: -1 S1 vio línea solo, +1 S5, 0 ninguno
-volatile unsigned long t_ultimo_extremo = 0;
+volatile uint16_t vel_avance = VEL_BASE;        // velocidad normal (según el nivel) o rápida
+volatile int8_t  lado_bif = 0;                  // rama elegida: -1 izq., +1 der., 0 SENSADO sin decidir
+volatile bool    bif_armada = true;             // se puede detectar una bifurcación nueva
+volatile unsigned long t_dos_ramas = 0;         // desde cuándo se ven dos ramas (0 = no se ven)
+volatile unsigned long t_una_rama  = 0;         // desde cuándo se ve una sola rama o ninguna (0 = se ven dos)
+volatile unsigned long t_bif       = 0;         // cuándo se detectó la bifurcación
+volatile bool    bif_es_union  = false;         // la detección actual es la unión de las ramas
+volatile bool    union_pendiente = false;       // hubo una bifurcación: la próxima es la unión
+volatile unsigned long t_fin_bif = 0;           // cuándo terminó la última bifurcación
+volatile int8_t  lado_ult_bif = 0;              // lado que se eligió en la última bifurcación
+volatile uint8_t bif_evento = 0;                // para loop: 1 detectada, 2 lado decidido, 3 terminó, 4 unión
+volatile uint8_t bif_ir = 0;                    // IR al detectarla (para el aviso)
 volatile bool    fin_reversa = false;           // lo levanta ISR_FinAccion; lo atiende loop
 volatile uint16_t ticks_rapido = 0;             // > 0: velocidad rápida; ISR_Tick la descuenta
 volatile bool    fin_rapido = false;            // lo levanta ISR_Tick; loop lo avisa por serial
@@ -356,7 +485,10 @@ void iniciar_accion(uint8_t acc);
 void reanudar();
 void ISR_FinAccion();
 void ISR_FinBifurcacion();
-int8_t elegir_lado_bif();
+int8_t elegir_lado_bif(uint8_t ir);
+void terminar_bifurcacion();
+uint8_t contar_ramas(uint8_t ir);
+uint8_t rama_del_lado(uint8_t ir, int8_t lado);
 void imprimir_config();
 void temporizador_config(timer_dev *t, voidFuncPtr isr);
 void temporizador_iniciar(timer_dev *t, uint32_t ms);
@@ -381,6 +513,16 @@ void publicar_estado();
 void arrancar();
 void detener(uint8_t nuevo_estado);
 bool linea_perdida();
+uint8_t ir_bits();
+void pid_seguir(uint8_t ir, uint8_t n);
+void pid_calcular(uint8_t ir, uint8_t n, bool reiniciar);
+uint8_t pid_comando(uint8_t cmd);
+bool pid_guardar();
+bool pid_cargar();
+void pid_imprimir();
+uint16_t vel_normal();
+uint16_t vel_rapida();
+void aplicar_nivel_vel();
 void stop_motors();
 void set_motors(int32_t izq, int32_t der, const char* state);
 void drive_motor(int pin_pwm, int pin_dir, int32_t v);
@@ -463,6 +605,10 @@ void setup() {
 
   // Calibración del color: se carga la guardada (aunque el sensor todavía no haya
   // respondido: se usará cuando se recupere). Si no hay, se calibra y se guarda al final.
+  if (pid_cargar()) Consola.print(F("[PID] Valores cargados de la flash: "));
+  else              Consola.print(F("[PID] Valores de fábrica: "));
+  pid_imprimir();
+
   if (cal_cargar()) {
     cal_valida = true;
     cal_completa = true;
@@ -490,7 +636,7 @@ void setup() {
   publicar_estado();
   t_ult_trama = millis();
   Wire.onReceive(i2c_recibir);     // la Pi escribe una trama de comando (4 bytes)
-  Wire.onRequest(i2c_responder);   // la Pi lee la trama de estado (17 bytes)
+  Wire.onRequest(i2c_responder);   // la Pi lee la trama de estado (ST_LEN = 25 bytes)
   // Solo con pull-ups en PB6/PB7 (Pi conectada o resistencias de 4.7k a 3.3 V).
   // Si la Pi se conecta después de encender, hay que reiniciar la Blue Pill.
   if (bus_con_pullups(SCL_RASP, SDA_RASP)) {
@@ -510,13 +656,16 @@ void setup() {
 
   // --- Interrupciones externas por cambio en los pines del seguidor ---
   // Cada sensor usa su propia línea EXTI (14, 0, 12, 13 y 9), así que no chocan.
+  // S5 solo si USAR_S5 es 1.
   // CHANGE: entra tanto cuando un sensor ve la línea como cuando la deja de ver.
   // Timer2 queda dedicado al PWM de los motores.
   attachInterrupt(IR_S1, ISR_Linea, CHANGE);
   attachInterrupt(IR_S2, ISR_Linea, CHANGE);
   attachInterrupt(IR_S3, ISR_Linea, CHANGE);
   attachInterrupt(IR_S4, ISR_Linea, CHANGE);
-  attachInterrupt(IR_S5, ISR_Linea, CHANGE);
+#if USAR_S5
+  attachInterrupt(IR_S5, ISR_Linea, CHANGE);   // con USAR_S5 0 no: si falla, no genera interrupciones falsas
+#endif
 
   digitalWrite(LED_PLACA, HIGH);   // LED apagado: setup() terminó
   Consola.println(F("[INFO] Sistema inicializado."));
@@ -537,6 +686,8 @@ void loop() {
   //   'b' BORRA la calibración guardada y empieza a calibrar (si se apaga sin terminar,
   //       al encender pedirá calibrar otra vez)
   //   'v' muestra la calibración en uso
+  //   PID: 'k' muestra Kp/Ki/Kd; 'Q'/'A' Kp +/-; 'W'/'Z' Ki +/-; 'E'/'D' Kd +/-;
+  //        'K' valores de fábrica; 'g' guardar en la flash; 'P' activar/desactivar el PID
   // Solo con MODO_SIN_PI 1:
   //   's' arranca, 'x' detiene
   //   '1'..'6' acciones de los colores (CMD_COL_FRE_RET_VEL ... CMD_COL_VEL_RET_FRE)
@@ -574,6 +725,17 @@ void loop() {
           cal_iniciar();
         }
       }
+    }
+    else if (c == 'k') pid_imprimir();
+    else if (c == 'Q' || c == 'A' || c == 'W' || c == 'Z' || c == 'E' || c == 'D' ||
+             c == 'K' || c == 'g' || c == 'P') {
+      // PID desde el Monitor Serie (lo mismo que los botones de la Pi)
+      uint8_t cmd = (c == 'Q') ? CMD_PID_KP_MAS : (c == 'A') ? CMD_PID_KP_MENOS :
+                    (c == 'W') ? CMD_PID_KI_MAS : (c == 'Z') ? CMD_PID_KI_MENOS :
+                    (c == 'E') ? CMD_PID_KD_MAS : (c == 'D') ? CMD_PID_KD_MENOS :
+                    (c == 'K') ? CMD_PID_FABRICA : (c == 'g') ? CMD_PID_GUARDAR :
+                    (pid_activo ? CMD_PID_DESACTIVAR : CMD_PID_ACTIVAR);
+      if (pid_comando(cmd) != RES_OK) Consola.println(F("[PID] Para guardar, el carro tiene que estar detenido."));
     }
     else if (c == 'v') {
       if (estado == EST_CALIBRACION) cal_avisar_paso();
@@ -621,11 +783,35 @@ void loop() {
       Consola.print(F(" | IR "));
       Consola.print(digitalRead(IR_S1) == LINEA ? 1 : 0); Consola.print(digitalRead(IR_S2) == LINEA ? 1 : 0);
       Consola.print(digitalRead(IR_S3) == LINEA ? 1 : 0); Consola.print(digitalRead(IR_S4) == LINEA ? 1 : 0);
-      Consola.print(digitalRead(IR_S5) == LINEA ? 1 : 0);
+      Consola.print(leer_s5() == LINEA ? 1 : 0);
       Consola.print(F(" | color: ")); Consola.println(color_nombre(color_actual));
     }
   }
 #endif
+  if (inicio_rapido) {
+    inicio_rapido = false;
+    Consola.print(F("[ACCION] Empieza la velocidad RAPIDA por ")); Consola.print(T_RAPIDO_MS);
+    Consola.println(F(" ms"));
+  }
+  if (bif_evento) {
+    noInterrupts();
+    uint8_t ev = bif_evento; bif_evento = 0;
+    int8_t lado = lado_bif; uint8_t irb = bif_ir;
+    interrupts();
+    if (ev == 3) {
+      Consola.println(F("[BIF] Terminó: sigue la línea normal"));
+    } else {
+      if (ev == 1 || ev == 4) {
+        Consola.print(ev == 4 ? F("[BIF] UNIÓN de ramas, IR S1..S5 = ") : F("[BIF] Bifurcación, IR S1..S5 = "));
+        for (uint8_t i = 0; i < 5; i++) Consola.print((irb >> i) & 1u);
+        Consola.print(F(" -> "));
+      } else {
+        Consola.print(F("[BIF] Lado decidido -> "));
+      }
+      Consola.println(lado < 0 ? F("rama IZQUIERDA") : lado > 0 ? F("rama DERECHA")
+                                : F("SENSADO: recto hasta que un extremo vea una rama"));
+    }
+  }
   if (fin_rapido) {
     fin_rapido = false;
     Consola.println(F("[ACCION] Fin de la velocidad rápida: vuelve a NORMAL"));
@@ -695,6 +881,9 @@ void loop() {
     Consola.print(F(" | S3 (Centro): ")); Consola.print(s3);
     Consola.print(F(" | S4: ")); Consola.print(s4);
     Consola.print(F(" | S5: ")); Consola.print(s5);
+#if !USAR_S5
+    Consola.print(F(" (ignorado)"));
+#endif
     Consola.println();
 
     // Sensor de color: crudo, normalizado (por mil de C) y color confirmado
@@ -725,6 +914,13 @@ void loop() {
     Consola.print(F("/")); Consola.print(PWM_MAX);
     Consola.print(F(" || Motores: ")); Consola.print(st);
     Consola.print(F(" | Estado: ")); Consola.println(estado_nombre(estado));
+    if (pid_activo) {
+      Consola.print(F("[PID] e: ")); Consola.print(pid_e);
+      Consola.print(F(" | u: ")); Consola.print(pid_u);
+      Consola.print(F(" | I: ")); Consola.print(pid_i);
+      Consola.print(pid_centrando ? F(" | CENTRANDO") : F(" | avanzando"));
+      Consola.print(F(" | nivel vel: ")); Consola.println(vel_nivel);
+    }
 
     Consola.print(F("[PROTOCOLO] ult_seq: ")); Consola.print(ult_seq);
     Consola.print(F(" (")); Consola.print(resultado_nombre(ult_resultado));
@@ -751,22 +947,30 @@ void ISR_Linea() {
   int s2 = digitalRead(IR_S2);
   int s3 = digitalRead(IR_S3);
   int s4 = digitalRead(IR_S4);
-  int s5 = digitalRead(IR_S5);
+  int s5 = leer_s5();                    // con USAR_S5 0: siempre sin línea
 
-  // SENSADO: recordar qué extremo vio la línea solo (marca antes de la bifurcación)
-  if (s1 == LINEA && s5 != LINEA)      { ultimo_extremo = -1; t_ultimo_extremo = millis(); }
-  else if (s5 == LINEA && s1 != LINEA) { ultimo_extremo = +1; t_ultimo_extremo = millis(); }
-  if (s1 != LINEA || s5 != LINEA) bif_armada = true;
+  const uint8_t ir = (uint8_t)((s1 == LINEA ? 0x01 : 0) | (s2 == LINEA ? 0x02 : 0) |
+                               (s3 == LINEA ? 0x04 : 0) | (s4 == LINEA ? 0x08 : 0) |
+                               (s5 == LINEA ? 0x10 : 0));
+  const uint8_t n_ramas = contar_ramas(ir);      // grupos separados de sensores con línea
+  const unsigned long ahora_l = millis();
+
+  // Una rama o ninguna: cuenta para terminar la bifurcación y para volver a armarla
+  if (n_ramas >= 2) t_una_rama = 0;
+  else if (t_una_rama == 0) t_una_rama = ahora_l ? ahora_l : 1;
+  if (!bif_armada && est == EST_RUN && t_una_rama != 0 && ahora_l - t_una_rama >= T_REARME_BIF_MS)
+    bif_armada = true;
 
   // Para el puente: cuándo se vio la línea al centro y si después pasó por un extremo
   if (s3 == LINEA) { t_ult_s3 = millis(); ext_desde_centro = false; }
   if (s1 == LINEA || s5 == LINEA) ext_desde_centro = true;
 
   // Mancha ancha: la cinta negra tapa como mucho 2 sensores vecinos. Si N_MANCHA o más
-  // ven "línea" a la vez, es algo más ancho (p. ej. un segmento de color que el IR ve
-  // oscuro): no se corrige ni se detecta bifurcación, se sigue recto.
+  // VECINOS ven "línea" a la vez (un solo grupo), es algo más ancho: se sigue recto.
+  // Dos grupos separados (p. ej. 11011) no son mancha: son las dos ramas de una bifurcación.
   uint8_t n_activos = (s1 == LINEA) + (s2 == LINEA) + (s3 == LINEA) + (s4 == LINEA) + (s5 == LINEA);
-  if (n_activos >= N_MANCHA) {
+  if (n_activos) t_sin_linea = 0;
+  if (n_activos >= N_MANCHA && n_ramas == 1) {
     set_motors(vel_avance, vel_avance, "MANCHA_RECTO");
     return;
   }
@@ -795,43 +999,101 @@ void ISR_Linea() {
   }
 #endif
 
-#if RECTO_EN_COLOR
-  // Sobre un tape de color (lo dice el sensor de color): recto, sin corregir
-  if (est == EST_RUN && s3 != LINEA && t_ult_color_visto != 0 &&
-      millis() - t_ult_color_visto < T_SEGMENTO_MS) {
-    set_motors(v, v, "RECTO_COLOR");
-    return;
+#if RECTO_EN_TAPE
+  // Cruce del tape (ver RECTO_EN_TAPE): recto solo mientras los IR están sobre el tape
+  if (est == EST_RUN && tape_fase != 0) {
+    unsigned long ahora_c = millis();
+    if (tape_fase == 1) {
+      if (n_activos == 0) { tape_fase = 2; t_tape_cruce = ahora_c; }       // IR entraron al tape
+      else if (ahora_c - t_tape_armado >= T_ESPERA_TAPE_MS) tape_fase = 0; // nunca llegaron
+    }
+    if (tape_fase == 2) {
+      if (n_activos > 0 || ahora_c - t_tape_cruce >= T_MAX_TAPE_MS) {
+        tape_fase = 0;                  // volvió a ver la línea (o se acabó el tiempo)
+        tape_cruzado = true;
+        t_sin_linea = 0;                // no buscar por el tiempo que estuvo sobre el tape
+      } else {
+        set_motors(v, v, "RECTO_TAPE");
+        return;
+      }
+    }
   }
 #endif
 
-  // Bifurcación: los dos extremos ven línea a la vez y el centro NO (en una "Y" las dos
-  // ramas ya están separadas). Se elige la rama (cfg_bif) y durante T_BIFURCACION_MS se
-  // sigue esa rama; ISR_FinBifurcacion vuelve a RUN.
-  if (est == EST_RUN && bif_armada && s1 == LINEA && s5 == LINEA && s3 != LINEA) {
-    bif_armada = false;                 // no volver a detectar la misma bifurcación
-    lado_bif = elegir_lado_bif();
-    est = EST_BIFURCACION;
-    estado = est;
-    temporizador_iniciar(TIM_BIF, T_BIFURCACION_MS);
+  // Bifurcación o unión (ver T_CONFIRMA_BIF_MS): dos ramas separadas durante T_CONFIRMA_BIF_MS
+  if (est == EST_RUN) {
+    if (n_ramas >= 2 && bif_armada) {
+      if (t_dos_ramas == 0) t_dos_ramas = ahora_l ? ahora_l : 1;
+      if (ahora_l - t_dos_ramas < T_CONFIRMA_BIF_MS) {
+        set_motors(v, v, "BIF_CONFIRMA");   // recto mientras se confirma (no girar a una rama)
+        return;
+      }
+      bif_armada = false;                 // no volver a detectar la misma bifurcación
+      t_dos_ramas = 0;
+      t_bif = ahora_l;
+      bif_ir = ir;
+      if (union_pendiente && ahora_l - t_fin_bif < T_UNION_MS) {
+        bif_es_union = true;              // las ramas se juntan: seguir la rama por la que viene
+        lado_bif = lado_ult_bif;
+        bif_evento = 4;
+      } else {
+        bif_es_union = false;
+        lado_bif = elegir_lado_bif(ir);   // 0 = SENSADO, todavía ningún extremo vio una rama
+        bif_evento = 1;
+      }
+      union_pendiente = false;
+      est = EST_BIFURCACION;
+      estado = est;
+      temporizador_iniciar(TIM_BIF, T_MAX_BIF_MS);
+    } else {
+      t_dos_ramas = 0;
+    }
   }
 
   if (est == EST_BIFURCACION) {
-    // La rama elegida tiene prioridad: se gira hacia el primer sensor de ese lado que vea línea
-    bool lado_elegido = (lado_bif < 0) ? (s1 == LINEA || s2 == LINEA) : (s4 == LINEA || s5 == LINEA);
-    bool lado_otro    = (lado_bif < 0) ? (s4 == LINEA || s5 == LINEA) : (s1 == LINEA || s2 == LINEA);
-    if (lado_elegido) {
-      if (lado_bif < 0) set_motors(VEL_CORR, vg, "BIF_IZQ");
-      else              set_motors(vg, VEL_CORR, "BIF_DER");
+    // Ya se ve una sola rama hace T_UNA_RAMA_MS: la otra quedó afuera, sigue normal
+    if (t_una_rama != 0 && ahora_l - t_una_rama >= T_UNA_RAMA_MS) {
+      temporizador_parar(TIM_BIF);
+      terminar_bifurcacion();
+      est = EST_RUN;
+      // sigue abajo con el seguimiento normal
+    } else {
+      // SENSADO sin decidir: el primer extremo que ve una rama decide
+      if (lado_bif == 0) {
+        if      (ir & IR_EXT_IZQ)                     lado_bif = -1;   // (los dos a la vez: izquierda)
+        else if (ir & IR_EXT_DER)                     lado_bif = +1;
+        else if (ahora_l - t_bif >= T_DECIDIR_BIF_MS) lado_bif = -1;
+        if (lado_bif != 0) bif_evento = 2;
+      }
+      if (lado_bif == 0) {
+        if (n_ramas >= 2) { set_motors(v, v, "BIF_ESPERA"); return; }   // recto entre las dos ramas
+        // se ve una sola rama (o nada) mientras decide: abajo, seguimiento normal
+      } else {
+        // Seguir SOLO el grupo de sensores del lado elegido; la otra rama se ignora
+        const uint8_t m = rama_del_lado(ir, lado_bif);
+        if (m == 0) {                     // no se ve nada: girar hacia el lado elegido
+          if (lado_bif < 0) set_motors(VEL_CORR, vg, "BIF_BUSCA_IZQ");
+          else              set_motors(vg, VEL_CORR, "BIF_BUSCA_DER");
+        } else if (m & 0x04) {            // la rama elegida está en S3: recto
+          set_motors(v, v, "BIF_RECTO");
+        } else if (m & 0x03) {            // en S1/S2: girar a la izquierda
+          ultimo_lado = -1;
+          set_motors(VEL_CORR, vg, "BIF_GIRA_IZQ");
+        } else {                          // en S4/S5: girar a la derecha
+          ultimo_lado = +1;
+          set_motors(vg, VEL_CORR, "BIF_GIRA_DER");
+        }
+        return;
+      }
     }
-    else if (s3 == LINEA) set_motors(v, v, "AVANZA");
-    else if (lado_otro) {
-      if (lado_bif < 0) set_motors(vg, VEL_CORR, "CORRIGE_DER");
-      else              set_motors(VEL_CORR, vg, "CORRIGE_IZQ");
-    }
+  }
+
+  // Seguimiento normal con el PID (si está activo)
+  if (pid_activo) {
+    pid_seguir(ir, n_activos);
     return;
   }
 
-  if (n_activos) t_sin_linea = 0;
   if (s3 == LINEA) {
     // Centrado: ambos a la velocidad de avance (VEL_BASE o VEL_RAPIDA)
     ultimo_lado = 0;
@@ -882,14 +1144,55 @@ void imprimir_config() {
   Consola.print(F(" | bifurcación: ")); Consola.println(bif_nombre(cfg_bif));
 }
 
-// Lado de la bifurcación según cfg_bif. SENSADO: hacia el extremo que vio la línea solo
-// en los últimos T_MARCA_BIF_MS (p. ej. una marca de tape a un lado antes de la "Y");
-// si ninguno, izquierda.
-int8_t elegir_lado_bif() {
+// Lado de la bifurcación según cfg_bif. SENSADO: hacia el extremo que ya ve una rama al
+// detectarla; si los dos, izquierda; si ninguno, 0 (se decide en ISR_Linea).
+int8_t elegir_lado_bif(uint8_t ir) {
   if (cfg_bif == CMD_BIF_DERECHA)   return +1;
   if (cfg_bif == CMD_BIF_IZQUIERDA) return -1;
-  if (ultimo_extremo != 0 && millis() - t_ultimo_extremo <= T_MARCA_BIF_MS) return ultimo_extremo;
-  return -1;
+  if (ir & IR_EXT_IZQ) return -1;
+  if (ir & IR_EXT_DER) return +1;
+  return 0;
+}
+
+// Fin de una bifurcación o de una unión (lo llaman ISR_Linea y ISR_FinBifurcacion)
+void terminar_bifurcacion() {
+  estado = EST_RUN;
+  bif_evento = 3;
+  if (bif_es_union) {
+    union_pendiente = false;            // ya se pasó la unión
+  } else {
+    union_pendiente = true;             // la próxima vez que se vean dos ramas es la unión
+    lado_ult_bif = lado_bif;
+    t_fin_bif = millis();
+  }
+}
+
+// Cantidad de grupos de sensores vecinos con línea (bit0 = S1 ... bit4 = S5).
+// 00100 -> 1, 01100 -> 1, 01010 -> 2, 10001 -> 2, 10101 -> 3, 00000 -> 0
+uint8_t contar_ramas(uint8_t ir) {
+  uint8_t n = 0, anterior = 0;
+  for (uint8_t i = 0; i < 5; i++) {
+    uint8_t b = (ir >> i) & 1u;
+    if (b && !anterior) n++;
+    anterior = b;
+  }
+  return n;
+}
+
+// Solo el grupo de más a la izquierda (lado < 0) o el de más a la derecha (lado > 0)
+// Ej.: 11011 (S1 S2 + S4 S5) izquierda -> S1 S2; derecha -> S4 S5
+uint8_t rama_del_lado(uint8_t ir, int8_t lado) {
+  uint8_t m = 0;
+  if (lado < 0) {
+    uint8_t i = 0;
+    while (i < 5 && !((ir >> i) & 1u)) i++;
+    while (i < 5 && ((ir >> i) & 1u)) { m |= (uint8_t)(1u << i); i++; }
+  } else {
+    int8_t i = 4;
+    while (i >= 0 && !((ir >> i) & 1u)) i--;
+    while (i >= 0 && ((ir >> i) & 1u)) { m |= (uint8_t)(1u << i); i--; }
+  }
+  return m;
 }
 
 // ============================================================================
@@ -904,10 +1207,10 @@ void ISR_FinAccion() {
   reanudar();
 }
 
-// TIM4 (un disparo): pasó la bifurcación -> vuelve al seguimiento normal
+// TIM4 (un disparo): T_MAX_BIF_MS de seguridad -> vuelve al seguimiento normal
 void ISR_FinBifurcacion() {
   if (estado != EST_BIFURCACION) return;
-  estado = EST_RUN;
+  terminar_bifurcacion();
   ISR_Linea();
 }
 
@@ -916,6 +1219,7 @@ void ISR_FinBifurcacion() {
 void reanudar() {
   noInterrupts();
   estado = EST_RUN;
+  t_sin_linea = 0;                                 // el tiempo detenido no cuenta como "sin línea"
   ISR_Linea();
   if (vel_izq <= 0 && vel_der <= 0) set_motors(vel_avance, vel_avance, "AVANZA");
   interrupts();
@@ -926,12 +1230,12 @@ void iniciar_accion(uint8_t acc) {
   if (acc == ACC_NINGUNA) return;
   noInterrupts();
   if (acc == ACC_VELOCIDAD) {
-    vel_avance = VEL_RAPIDA;                       // rápida por T_RAPIDO_MS (ISR_Tick la termina)
-    ticks_rapido = (uint16_t)(T_RAPIDO_MS / T_TICK_MS);
-    ISR_Linea();                                   // aplica la nueva velocidad ya
+    // No acelera todavía: espera a que los IR terminen de cruzar el tape (ver ISR_Tick)
+    rapido_pendiente = true;
+    t_rapido_pendiente = millis();
+    if (tape_fase != 0) tape_cruzado = false;      // esperar el cruce de ESTE tape
     interrupts();
-    Consola.print(F("[ACCION] Velocidad RAPIDA por ")); Consola.print(T_RAPIDO_MS / 1000);
-    Consola.println(F(" s"));
+    Consola.println(F("[ACCION] Velocidad RAPIDA: empieza al terminar de cruzar el tape"));
     return;
   }
   temporizador_parar(TIM_BIF);                     // una acción termina la bifurcación
@@ -942,8 +1246,8 @@ void iniciar_accion(uint8_t acc) {
   } else {                                         // ACC_RETROCEDER
     estado = EST_ACT_REVERSA;
     ignorar_segmentos = 1;                         // al volver se pasa otra vez por este segmento
-    set_motors(-(int32_t)VEL_REVERSA, -(int32_t)VEL_REVERSA, "RETROCEDE");   // recto, sin seguir la línea
-    temporizador_iniciar(TIM_ACCION, T_REVERSA_MS);
+    set_motors(-(int32_t)VEL_REVERSA, -(int32_t)VEL_REVERSA, "RETROCEDE");   // en <= 5 ms ISR_Tick
+    temporizador_iniciar(TIM_ACCION, T_REVERSA_MS);  // empieza a desandar (SEGUIR_EN_REVERSA)
   }
   interrupts();
   Consola.print(F("[ACCION] ")); Consola.println(accion_nombre(acc));
@@ -1013,9 +1317,45 @@ void ISR_Tick() {
 #if !COLOR_POR_INTERRUPCION
   color_consultar = true;
 #endif
+  pid_toca = true;                       // el PID se recalcula una vez por tick (5 ms)
   ISR_Linea();                           // solo actúa en RUN o BIFURCACION
+#if SEGUIR_EN_REVERSA
+  {
+    uint8_t est_t = estado;
+    if (est_t == EST_RUN || est_t == EST_BIFURCACION) {
+      // Avanzando: guardar lo que hacen los motores (para poder desandarlo)
+      hist_izq[hist_fin] = (int16_t)(vel_izq / 2);
+      hist_der[hist_fin] = (int16_t)(vel_der / 2);
+      hist_fin = (uint16_t)((hist_fin + 1) % N_HIST);
+      if (hist_n < N_HIST) hist_n++;
+    } else if (est_t == EST_ACT_REVERSA) {
+      // Retrocediendo: repetir lo guardado al revés, empezando por lo más reciente
+      if (hist_n) {
+        hist_fin = (uint16_t)((hist_fin + N_HIST - 1) % N_HIST);
+        hist_n--;
+        int32_t vi = 2 * (int32_t)hist_izq[hist_fin], vd = 2 * (int32_t)hist_der[hist_fin];
+        const char* st = (vi == vd) ? "REV_RECTO" : (vi < vd) ? "REV_DESHACE_IZQ" : "REV_DESHACE_DER";
+        set_motors(-vi, -vd, st);
+      } else {
+        set_motors(-(int32_t)VEL_REVERSA, -(int32_t)VEL_REVERSA, "RETROCEDE");
+      }
+    }
+  }
+#endif
+  // Frenado o retrocediendo: el cruce armado no vence (se cruza al seguir avanzando)
+  if (tape_fase == 1 && estado != EST_RUN && estado != EST_BIFURCACION) t_tape_armado = millis();
+  // Azul pendiente: acelerar cuando los IR terminaron de cruzar el tape
+  if (rapido_pendiente && estado == EST_RUN) {
+    if (tape_cruzado || millis() - t_rapido_pendiente >= T_MAX_ESPERA_RAPIDO_MS) {
+      rapido_pendiente = false;
+      vel_avance = vel_rapida();
+      ticks_rapido = (uint16_t)(T_RAPIDO_MS / T_TICK_MS);
+      inicio_rapido = true;
+      ISR_Linea();                       // aplica la velocidad rápida ya
+    }
+  }
   if (ticks_rapido && --ticks_rapido == 0) {
-    vel_avance = VEL_BASE;
+    vel_avance = vel_normal();
     fin_rapido = true;
     ISR_Linea();                         // aplica la velocidad normal ya (si está avanzando)
   }
@@ -1206,7 +1546,13 @@ void procesar_color() {
   if (!cal_valida) return;                           // sin referencias no se puede clasificar
   uint8_t c = clasificar_color(col_c, col_r, col_g, col_b);
   if (c == COLOR_ROJO || c == COLOR_VERDE || c == COLOR_AZUL)
-    t_ult_color_visto = millis();                    // para RECTO_EN_COLOR (sin esperar confirmación)
+  {
+    t_ult_color_visto = millis();
+    noInterrupts();                                  // arma el cruce del tape (RECTO_EN_TAPE)
+    t_tape_armado = t_ult_color_visto;
+    if (tape_fase == 0) tape_fase = 1;
+    interrupts();
+  }
   if (c == color_candidato) {
     if (n_iguales < 255) n_iguales++;
   } else {
@@ -1459,7 +1805,7 @@ void cal_imprimir_referencias() {
 }
 
 // ============================================================================
-// COMUNICACIÓN I2C CON LA RASPBERRY PI (protocolo.h v0x03)
+// COMUNICACIÓN I2C CON LA RASPBERRY PI (protocolo.h v0x06)
 // ============================================================================
 
 #if !MODO_SIN_PI
@@ -1511,6 +1857,13 @@ void ejecutar_comando(uint8_t seq, uint8_t cmd) {
       arrancar();
     }
   }
+  else if (cmd_es_vel(cmd)) {                   // velocidad: en cualquier estado, ya
+    vel_nivel = vel_nivel_de_cmd(cmd);
+    aplicar_nivel_vel();
+  }
+  else if (cmd_es_pid(cmd)) {                   // PID: en cualquier estado (guardar, detenido)
+    r = pid_comando(cmd);
+  }
   else if (cmd_es_color(cmd)) {                 // configurar solo detenido (o calibrando)
     if (estado != EST_IDLE && estado != EST_CALIBRACION) r = RES_ERR_ESTADO;
     else cfg_color = cmd;
@@ -1535,7 +1888,7 @@ void ejecutar_comando(uint8_t seq, uint8_t cmd) {
   publicar_estado();                            // la Pi ve la confirmación en su siguiente lectura
 }
 
-// Arma la trama de estado de 17 bytes y la deja lista para la ISR de I2C
+// Arma la trama de estado de ST_LEN bytes (25 en v0x06) y la deja lista para la ISR de I2C
 void publicar_estado() {
   estado_t e;
   e.version       = PROTO_VERSION;
@@ -1546,13 +1899,20 @@ void publicar_estado() {
   e.banderas      = (uint8_t)(banderas_fijas
                     | (linea_perdida() ? BAN_LINEA_PERDIDA : 0)
                     | ((tcs_ok && !color_falla) ? 0 : BAN_SENSOR_COLOR_FALLA)
-                    | (cal_restantes ? BAN_CAL_MIDIENDO : 0));
+                    | (cal_restantes ? BAN_CAL_MIDIENDO : 0)
+                    | (pid_activo ? BAN_PID_ACTIVO : 0)
+                    | ((pid_activo && pid_centrando && estado == EST_RUN) ? BAN_PID_CENTRANDO : 0));
   e.cfg_color     = cfg_color;
   e.cfg_bif       = cfg_bif;
   e.color         = (estado == EST_CALIBRACION) ? cal_color_paso(cal_paso) : color_actual;
   e.cuenta_r      = count_red;
   e.cuenta_g      = count_green;
   e.cuenta_b      = count_blue;
+  e.ir            = ir_bits();                  // lo que ven los 5 IR (bit0 = S1 ... bit4 = S5)
+  e.vel_nivel     = vel_nivel;
+  e.kp            = pid_kp;
+  e.ki            = pid_ki;
+  e.kd            = pid_kd;
 
   uint8_t b[ST_LEN];
   estado_codificar(&e, b);
@@ -1566,8 +1926,11 @@ void publicar_estado() {
 // Cada recorrido empieza a velocidad normal y sin acciones pendientes.
 void arrancar() {
   noInterrupts();
-  vel_avance = VEL_BASE;
+  vel_avance = vel_normal();
   ticks_rapido = 0;
+  rapido_pendiente = false;
+  tape_fase = 0;
+  tape_cruzado = false;
   puente = false;
   t_ult_s3 = millis();                            // se arranca sobre la línea
   ultimo_lado = 0;
@@ -1575,8 +1938,15 @@ void arrancar() {
   ext_desde_centro = false;
   ignorar_segmentos = 0;
   colores_vuelta = 0;                             // cada recorrido empieza con los 3 colores
+#if SEGUIR_EN_REVERSA
+  hist_n = 0;                                     // camino nuevo: se borra lo guardado
+  hist_fin = 0;
+#endif
   bif_armada = true;
-  ultimo_extremo = 0;
+  t_dos_ramas = 0;
+  t_una_rama = 0;
+  bif_es_union = false;
+  union_pendiente = false;
   estado = EST_RUN;
   ISR_Linea();
   interrupts();
@@ -1588,7 +1958,10 @@ void detener(uint8_t nuevo_estado) {
   noInterrupts();
   estado = nuevo_estado;
   ticks_rapido = 0;                              // cancela la velocidad rápida
-  vel_avance = VEL_BASE;
+  rapido_pendiente = false;
+  tape_fase = 0;
+  tape_cruzado = false;
+  vel_avance = vel_normal();
   puente = false;
   temporizador_parar(TIM_ACCION);
   temporizador_parar(TIM_BIF);
@@ -1596,10 +1969,19 @@ void detener(uint8_t nuevo_estado) {
   interrupts();
 }
 
+// Los 5 IR en un byte para la Pi: bit0 = S1 ... bit4 = S5, 1 = ese sensor ve la línea
+uint8_t ir_bits() {
+  return (uint8_t)((digitalRead(IR_S1) == LINEA ? 0x01 : 0) |
+                   (digitalRead(IR_S2) == LINEA ? 0x02 : 0) |
+                   (digitalRead(IR_S3) == LINEA ? 0x04 : 0) |
+                   (digitalRead(IR_S4) == LINEA ? 0x08 : 0) |
+                   (leer_s5() == LINEA ? 0x10 : 0));   // con USAR_S5 0 siempre 0
+}
+
 bool linea_perdida() {
   return digitalRead(IR_S1) != LINEA && digitalRead(IR_S2) != LINEA &&
          digitalRead(IR_S3) != LINEA && digitalRead(IR_S4) != LINEA &&
-         digitalRead(IR_S5) != LINEA;
+         leer_s5() != LINEA;
 }
 
 // true si las dos líneas del bus están en alto con pull-down interno activo, es decir,
@@ -1612,6 +1994,189 @@ bool bus_con_pullups(int pin_scl, int pin_sda) {
   pinMode(pin_scl, INPUT);
   pinMode(pin_sda, INPUT);
   return ok;
+}
+
+// ============================================================================
+// NIVELES DE VELOCIDAD Y PID
+// ============================================================================
+
+uint16_t vel_normal() {                          // VEL_BASE * % del nivel
+  uint32_t v = (uint32_t)VEL_BASE * vel_nivel_pct(vel_nivel) / 100u;
+  return (uint16_t)(v > PWM_MAX ? PWM_MAX : v);
+}
+uint16_t vel_rapida() {                          // acción "cambio de velocidad": 1.5 x
+  uint32_t v = (uint32_t)vel_normal() * 3u / 2u;
+  return (uint16_t)(v > PWM_MAX ? PWM_MAX : v);
+}
+void aplicar_nivel_vel() {
+  noInterrupts();
+  vel_avance = ticks_rapido ? vel_rapida() : vel_normal();
+  ISR_Linea();                                   // aplica la velocidad nueva ya
+  interrupts();
+  Consola.print(F("[VEL] Nivel ")); Consola.print(vel_nivel);
+  Consola.print(F(" = ")); Consola.print(vel_nivel_pct(vel_nivel)); Consola.println(F(" %"));
+}
+
+// Seguimiento con PID (lo llama ISR_Linea en RUN, fuera de bifurcación/tape/mancha).
+// Recalcula una vez por tick de 5 ms (pid_toca); entre ticks reaplica la última salida.
+// Si antes los motores los manejaba otra regla (arranque, tape, bifurcación...), empieza
+// de cero: sin I acumulado ni derivada vieja.
+void pid_seguir(uint8_t ir, uint8_t n) {
+  const char* st = (const char*)motor_state;
+  bool venia = (st == ST_PID || st == ST_PID_C_IZQ || st == ST_PID_C_DER);
+  if (!venia || pid_toca) {
+    pid_toca = false;
+    pid_calcular(ir, n, !venia);
+  } else if (pid_centrando && n > 0) {
+    // Girando en el lugar la línea cruza rápido: revisar el centrado en cada cambio de
+    // sensor, sin esperar al tick. Sale al quedar centrada o si ya pasó al otro lado.
+    static const int32_t PESO[5] = { -2000, -1000, 0, 1000, 2000 };
+    int32_t suma = 0;
+    for (uint8_t i = 0; i < 5; i++) if (ir & (1u << i)) suma += PESO[i];
+    const int32_t e = suma / n;
+    if ((e < 0 ? -e : e) <= E_CENTRADO || (e > 0) != (pid_e > 0)) {
+      pid_centrando = false;
+      pid_i = 0;
+      pid_e = e;
+      pid_u = (int32_t)pid_kp * e / (int32_t)PID_ESCALA_KP;
+    }
+  }
+  const int32_t v = vel_avance;
+  const int32_t u = pid_u;
+  if (pid_centrando) {
+    // Curva: girar en el lugar hacia la línea hasta que quede centrada
+    int32_t m = u < 0 ? -u : u;
+    if (m < VEL_GIRO_MIN) m = VEL_GIRO_MIN;
+    if (m > VEL_GIRO_MAX) m = VEL_GIRO_MAX;
+    if (pid_e > 0) { ultimo_lado = +1; set_motors(m, -m, ST_PID_C_DER); }
+    else           { ultimo_lado = -1; set_motors(-m, m, ST_PID_C_IZQ); }
+  } else {
+    int32_t izq = v + u, der = v - u;
+    if (izq < 0) izq = 0;
+    if (izq > PWM_MAX) izq = PWM_MAX;
+    if (der < 0) der = 0;
+    if (der > PWM_MAX) der = PWM_MAX;
+    set_motors(izq, der, ST_PID);
+  }
+}
+
+void pid_calcular(uint8_t ir, uint8_t n, bool reiniciar) {
+  static const int32_t PESO[5] = { -2000, -1000, 0, 1000, 2000 };
+  const unsigned long ahora = millis();
+  int32_t e;
+  if (n > 0) {
+    int32_t suma = 0;
+    for (uint8_t i = 0; i < 5; i++) if (ir & (1u << i)) suma += PESO[i];
+    e = suma / n;
+    pid_t_linea = ahora;
+  } else if (!reiniciar && ahora - pid_t_linea < T_HUECO_MS) {
+    e = pid_e;                                   // la cinta pasa entre dos sensores
+  } else {
+    e = (pid_e > 0) ? E_PERDIDA : (pid_e < 0) ? -E_PERDIDA : 0;   // perdida: hacia el último lado
+  }
+
+  if (reiniciar) {
+    pid_i = 0;
+    pid_ef = e;
+    for (uint8_t i = 0; i < N_DERIV; i++) pid_hist[i] = e;
+    pid_hi = 0;
+    pid_centrando = false;
+  }
+
+  // Curva: girar en el lugar desde E_CURVA hasta E_CENTRADO (histéresis)
+  const int32_t ae = e < 0 ? -e : e;
+  if (!pid_centrando && ae >= E_CURVA) {
+    pid_centrando = true;
+  } else if (pid_centrando && (ae <= E_CENTRADO || (n > 0 && (e > 0) != (pid_e > 0)))) {
+    pid_centrando = false;                       // centrada (o ya pasó al otro lado)
+    pid_i = 0;                                   // centrado: empieza a avanzar sin I viejo
+  }
+
+  // D: e filtrado (paso bajo) y cambio en los últimos N_DERIV ticks
+  pid_ef += (e - pid_ef) / 4;
+  const int32_t ef_viejo = pid_hist[pid_hi];
+  pid_hist[pid_hi] = pid_ef;
+  pid_hi = (uint8_t)((pid_hi + 1) % N_DERIV);
+  const int32_t d = pid_ef - ef_viejo;
+
+  // I: solo avanzando; con tope, y se descarga cuando la línea está centrada
+  if (!pid_centrando) {
+    pid_i += e;
+    if (e == 0) pid_i -= pid_i / 8;
+    if (pid_i >  I_MAX) pid_i =  I_MAX;
+    if (pid_i < -I_MAX) pid_i = -I_MAX;
+  }
+
+  pid_e = e;
+  pid_u = (int32_t)pid_kp * e / (int32_t)PID_ESCALA_KP
+        + (int32_t)pid_ki * pid_i / (int32_t)PID_ESCALA_KI
+        + (int32_t)pid_kd * d / (int32_t)PID_ESCALA_KD;
+}
+
+// Comandos CMD_PID_* (de la Pi o del Monitor Serie). Devuelve RES_OK o RES_ERR_ESTADO.
+uint8_t pid_comando(uint8_t cmd) {
+  int32_t kp = pid_kp, ki = pid_ki, kd = pid_kd;
+  switch (cmd) {
+    case CMD_PID_KP_MAS:   kp += PID_PASO_KP; break;
+    case CMD_PID_KP_MENOS: kp -= PID_PASO_KP; break;
+    case CMD_PID_KI_MAS:   ki += PID_PASO_KI; break;
+    case CMD_PID_KI_MENOS: ki -= PID_PASO_KI; break;
+    case CMD_PID_KD_MAS:   kd += PID_PASO_KD; break;
+    case CMD_PID_KD_MENOS: kd -= PID_PASO_KD; break;
+    case CMD_PID_FABRICA:  kp = PID_KP_FABRICA; ki = PID_KI_FABRICA; kd = PID_KD_FABRICA; break;
+    case CMD_PID_ACTIVAR:    pid_activo = true;  break;
+    case CMD_PID_DESACTIVAR: pid_activo = false; break;
+    case CMD_PID_GUARDAR:
+      if (estado_en_movimiento(estado)) return RES_ERR_ESTADO;   // grabar frena el programa
+      Consola.println(pid_guardar() ? F("[PID] Guardado en la flash.") : F("[PID] ERROR al guardar."));
+      return RES_OK;
+    default: return RES_ERR_DESCONOCIDO;
+  }
+  if (kp < 0) kp = 0;
+  if (kp > (int32_t)PID_MAX_KP) kp = PID_MAX_KP;
+  if (ki < 0) ki = 0;
+  if (ki > (int32_t)PID_MAX_KI) ki = PID_MAX_KI;
+  if (kd < 0) kd = 0;
+  if (kd > (int32_t)PID_MAX_KD) kd = PID_MAX_KD;
+  noInterrupts();
+  pid_kp = (uint16_t)kp; pid_ki = (uint16_t)ki; pid_kd = (uint16_t)kd;
+  if (cmd == CMD_PID_ACTIVAR || cmd == CMD_PID_DESACTIVAR) ISR_Linea();   // cambia ya
+  interrupts();
+  pid_imprimir();
+  return RES_OK;
+}
+
+bool pid_guardar() {
+  if (!flash_ok) return false;
+  bool ok = flash_escribir(DIR_PID_MAGICO, 0);
+  ok = ok && flash_escribir(DIR_PID_MAGICO + 1, pid_kp);
+  ok = ok && flash_escribir(DIR_PID_MAGICO + 2, pid_ki);
+  ok = ok && flash_escribir(DIR_PID_MAGICO + 3, pid_kd);
+  ok = ok && flash_escribir(DIR_PID_MAGICO, PID_MAGICO);
+  return ok;
+}
+
+bool pid_cargar() {
+  if (!flash_ok) return false;
+  uint16_t m, kp, ki, kd;
+  if (EEPROM.read(DIR_PID_MAGICO, &m) != EEPROM_OK || m != PID_MAGICO) return false;
+  if (EEPROM.read(DIR_PID_MAGICO + 1, &kp) != EEPROM_OK) return false;
+  if (EEPROM.read(DIR_PID_MAGICO + 2, &ki) != EEPROM_OK) return false;
+  if (EEPROM.read(DIR_PID_MAGICO + 3, &kd) != EEPROM_OK) return false;
+  if (kp > PID_MAX_KP || ki > PID_MAX_KI || kd > PID_MAX_KD) return false;
+  pid_kp = kp; pid_ki = ki; pid_kd = kd;
+  return true;
+}
+
+void pid_imprimir() {
+  Consola.print(F("[PID] ")); Consola.print(pid_activo ? F("ACTIVO") : F("desactivado"));
+  Consola.print(F(" | Kp = ")); Consola.print(pid_kp / 100); Consola.print('.');
+  if (pid_kp % 100 < 10) Consola.print('0'); Consola.print(pid_kp % 100);
+  Consola.print(F(" | Ki = ")); Consola.print(pid_ki / 1000); Consola.print('.');
+  if (pid_ki % 1000 < 100) Consola.print('0'); if (pid_ki % 1000 < 10) Consola.print('0');
+  Consola.print(pid_ki % 1000);
+  Consola.print(F(" | Kd = ")); Consola.print(pid_kd / 100); Consola.print('.');
+  if (pid_kd % 100 < 10) Consola.print('0'); Consola.println(pid_kd % 100);
 }
 
 // ============================================================================
