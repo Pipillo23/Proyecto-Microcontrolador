@@ -26,6 +26,11 @@
  *   EST_CALIBRACION el campo ST_COLOR dice que color toca medir y la bandera
  *   BAN_CAL_MIDIENDO indica que el STM32 esta promediando las muestras.
  *
+ * Sensores IR (protocolo v0x04): la trama de estado trae ST_IR con los 5 sensores
+ *   del seguidor (bit0 = S1 izquierda ... bit4 = S5 derecha). La pantalla los muestra
+ *   en la linea "Sensores IR" ([#] verde = ve la linea). El STM32 tiene que tener
+ *   el mismo protocolo.h (v0x04); si no, sale "VERSION INCOMPATIBLE".
+ *
  * Diseno: un solo hilo. Cada 20 ms se lee la trama de estado, se envian los
  * comandos pendientes y, si no se envio nada en 100 ms, un HEARTBEAT. Si la
  * interfaz se cuelga, los heartbeats se detienen y el STM32 para el carro en
@@ -761,6 +766,7 @@ private:
                           Calibracion };
 
     void dibujarCalibracion(const estado_t& e, const char* avisoCfg);
+    void dibujarIR(uint8_t ir);
 
     uint8_t accRestanteVerde(int i) const;                 /* las 2 acciones que no tiene el rojo */
     uint8_t accAzul() const { return static_cast<uint8_t>(6u - accRojo_ - accVerde_); }  /* 1+2+3 = 6 */
@@ -961,6 +967,7 @@ void Interfaz::dibujar(uint64_t now)
         p("Conteo       : Rojo %5u    Verde %5u    Azul %5u" FIN,
           static_cast<unsigned>(e.cuenta_r), static_cast<unsigned>(e.cuenta_g),
           static_cast<unsigned>(e.cuenta_b));
+        dibujarIR(e.ir);
         if (e.cfg_color)
             p("Colores      : [0x%02X] Rojo=%s, Verde=%s, Azul=%s" FIN, e.cfg_color,
               accion_nombre(color_accion(e.cfg_color, COLOR_ROJO)),
@@ -1029,6 +1036,18 @@ void Interfaz::dibujar(uint64_t now)
       pantalla_ == Pantalla::Calibracion ? "   m: medir" : "");
     p("\033[J");
     escribirStdout(buf_);
+}
+
+/* Sensores infrarrojos (ST_IR, protocolo v0x04), de S1 (izquierda) a S5 (derecha):
+ *   [#] en verde = ese sensor ve la linea, [ ] = no la ve.  Al final, el texto 0/1. */
+void Interfaz::dibujarIR(uint8_t ir)
+{
+    char txt[IR_N + 1];
+    p("Sensores IR  :");
+    for (uint8_t n = 1; n <= IR_N; n++)
+        p("  S%u %s" NORM_T, static_cast<unsigned>(n),
+          ir_ve_linea(ir, n) ? VERDE_T NEGR_T "[#]" : "[ ]");
+    p("   (%s)" FIN, ir_texto(ir, txt));
 }
 
 void Interfaz::dibujarCalibracion(const estado_t& e, const char* avisoCfg)
