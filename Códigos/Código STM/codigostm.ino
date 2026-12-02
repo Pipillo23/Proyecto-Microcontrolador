@@ -24,15 +24,16 @@ const int IN4 = PA4;   // dirección motor derecho (LOW adelante / HIGH reversa)
 
 // Seguidor de Pista (5 Canales: S1 izq. extremo ... S5 der. extremo)
 const int IR_S1 = PB14;
-const int IR_S2 = PB0;
+const int IR_S2 = PA7;
 const int IR_S3 = PB12;
 const int IR_S4 = PB13;
-const int IR_S5 = PA9;
+const int IR_S5 = PA10;
+
 // 0 = S5 IGNORADO (no funciona bien): el programa hace como si S5 nunca viera la línea
 //     y no le pone interrupción. OJO: sin S5 el carro ve poco la rama derecha de las
 //     bifurcaciones; en SENSADO elige siempre la izquierda. Conviene arreglar S5 y poner 1.
 // 1 = S5 normal, como antes.
-#define USAR_S5 0
+#define USAR_S5 1
 
 // Nivel que entrega el sensor cuando está SOBRE la línea
 const int LINEA = HIGH;
