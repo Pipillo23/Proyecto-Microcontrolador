@@ -15,6 +15,8 @@
  * Ejecutar:
  *   ./carro_pi                    interfaz con el STM32 (/dev/i2c-1, 0x42)
  *   ./carro_pi --bus /dev/i2c-N   usar otro bus I2C
+ *   ./carro_pi --config RUTA      otro archivo de configuracion
+ *                                 (por defecto: carro_config.txt junto al ejecutable)
  *
  * Teclas: flechas = mover, Enter = elegir, Esc = volver, q = salir (envia STOP)
  *        (en la pantalla del PID, Enter se puede mantener/repetir para varios pasos)
@@ -52,6 +54,18 @@
  *   no cambian la velocidad y se muestra un mensaje de error. El STM32 tambien rechaza
  *   los comandos de configuracion en movimiento (RES_ERR_ESTADO).
  *
+ * CONFIGURACION GUARDADA EN LA RASPBERRY (carro_config.txt):
+ *   La Pi guarda colores, bifurcacion, nivel de velocidad, PID activo/desactivado y
+ *   Kp, Ki, Kd en un archivo de texto, apenas el STM32 confirma cada cambio. Al
+ *   conectarse (y despues de cualquier reinicio del STM32) la Pi compara lo que tiene
+ *   el STM32 con el archivo y le manda, de a un comando, lo que no coincida:
+ *   colores, bifurcacion, velocidad, PID activo, y Kp/Ki/Kd con pasos +/- (el
+ *   protocolo no tiene "fijar valor"). Solo lo hace con el carro detenido.
+ *   La Pi manda: si alguien cambia algo desde el Monitor Serie del STM32, la Pi lo
+ *   vuelve a poner como dice el archivo.
+ *   Si el archivo no existe (primera vez), se toma lo que tenga el STM32 y se crea.
+ *   La calibracion del sensor de color NO va en el archivo: sigue en el STM32.
+ *
  * Diseno: un solo hilo. Cada 20 ms se lee la trama de estado, se envian los
  * comandos pendientes y, si no se envio nada en 100 ms, un HEARTBEAT. Si la
  * interfaz se cuelga, los heartbeats se detienen y el STM32 para el carro en
@@ -74,6 +88,7 @@
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <string>
@@ -86,6 +101,7 @@
 #include <termios.h>
 #include <unistd.h>
 #include <linux/i2c-dev.h>
+#include <limits.h>
 
 extern "C" {
 #include "protocolo.h"
@@ -106,6 +122,94 @@ constexpr uint64_t    T_CAL_MOVER_MS    = 1000; /* calibracion: tras cambiar de 
                                                    minimo antes de aceptar otra medicion, para
                                                    que un Enter o una m de mas no mida el
                                                    color siguiente sin mover el sensor       */
+
+constexpr int         SYNC_FALLOS_MAX   = 3;    /* comandos de restauracion rechazados seguidos
+                                                   -> se deja de restaurar (aviso en pantalla) */
+
+/* ---- Configuracion guardada en la Raspberry ------------------------------ */
+struct ConfigCarro {
+    uint8_t  color = 0;          /* CMD_COL_* */
+    uint8_t  bif   = 0;          /* CMD_BIF_* */
+    uint8_t  vel   = 0;          /* 1..VEL_NIVELES */
+    bool     pidActivo = true;
+    uint16_t kp = 0, ki = 0, kd = 0;   /* mismas escalas que protocolo.h */
+};
+
+/* Valor de PID valido: dentro de 0..max y multiplo del paso (si no, la restauracion con
+ * pasos +/- nunca llegaria exacto). Se redondea al paso mas cercano. */
+uint16_t pidAjustar(long v, unsigned paso, unsigned max)
+{
+    if (v < 0) v = 0;
+    if (v > static_cast<long>(max)) v = static_cast<long>(max);
+    long r = ((v + static_cast<long>(paso) / 2) / static_cast<long>(paso)) * static_cast<long>(paso);
+    if (r > static_cast<long>(max)) r -= static_cast<long>(paso);
+    return static_cast<uint16_t>(r);
+}
+
+/* Lee el archivo "clave = valor". Tiene que traer los 7 datos y todos validos; si no,
+ * devuelve false (y la Pi toma la configuracion del STM32 y reescribe el archivo). */
+bool cargarConfig(const std::string& ruta, ConfigCarro& c)
+{
+    FILE* f = std::fopen(ruta.c_str(), "r");
+    if (!f) return false;
+    ConfigCarro n;
+    unsigned leidos = 0;               /* bit por campo */
+    char linea[160];
+    while (std::fgets(linea, sizeof linea, f)) {
+        char clave[32];
+        long v;
+        if (linea[0] == '#') continue;
+        if (std::sscanf(linea, " %31[^= \t] = %li", clave, &v) != 2) continue;
+        const std::string k = clave;
+        if (k == "colores" && v >= 0 && v <= 0xFF && cmd_es_color(static_cast<uint8_t>(v))) {
+            n.color = static_cast<uint8_t>(v); leidos |= 1u;
+        } else if (k == "bifurcacion" && v >= 0 && v <= 0xFF && cmd_es_bif(static_cast<uint8_t>(v))) {
+            n.bif = static_cast<uint8_t>(v); leidos |= 2u;
+        } else if (k == "velocidad" && v >= 0 && v <= 0xFF && vel_nivel_valido(static_cast<uint8_t>(v))) {
+            n.vel = static_cast<uint8_t>(v); leidos |= 4u;
+        } else if (k == "pid_activo" && (v == 0 || v == 1)) {
+            n.pidActivo = (v == 1); leidos |= 8u;
+        } else if (k == "kp") {
+            n.kp = pidAjustar(v, PID_PASO_KP, PID_MAX_KP); leidos |= 16u;
+        } else if (k == "ki") {
+            n.ki = pidAjustar(v, PID_PASO_KI, PID_MAX_KI); leidos |= 32u;
+        } else if (k == "kd") {
+            n.kd = pidAjustar(v, PID_PASO_KD, PID_MAX_KD); leidos |= 64u;
+        }
+    }
+    std::fclose(f);
+    if (leidos != 0x7Fu) return false;
+    c = n;
+    return true;
+}
+
+/* Escribe el archivo de forma segura: primero un .tmp y despues rename (si se corta la
+ * corriente a mitad, queda el archivo anterior entero). */
+bool guardarConfig(const std::string& ruta, const ConfigCarro& c)
+{
+    const std::string tmp = ruta + ".tmp";
+    FILE* f = std::fopen(tmp.c_str(), "w");
+    if (!f) return false;
+    std::fprintf(f, "# Configuracion del carro seguidor de linea (la escribe carro_pi).\n");
+    std::fprintf(f, "# Se puede editar a mano con carro_pi cerrado. Kp y Kd en centesimas, Ki en milesimas.\n");
+    std::fprintf(f, "colores     = 0x%02X   # %s\n", c.color, cmd_nombre(c.color));
+    std::fprintf(f, "bifurcacion = 0x%02X   # %s\n", c.bif, cmd_nombre(c.bif));
+    std::fprintf(f, "velocidad   = %u      # nivel 1..%u (%u %%)\n", static_cast<unsigned>(c.vel),
+                 static_cast<unsigned>(VEL_NIVELES), static_cast<unsigned>(vel_nivel_pct(c.vel)));
+    std::fprintf(f, "pid_activo  = %u\n", c.pidActivo ? 1u : 0u);
+    std::fprintf(f, "kp          = %u\n", static_cast<unsigned>(c.kp));
+    std::fprintf(f, "ki          = %u\n", static_cast<unsigned>(c.ki));
+    std::fprintf(f, "kd          = %u\n", static_cast<unsigned>(c.kd));
+    bool ok = std::fflush(f) == 0 && ::fsync(::fileno(f)) == 0;
+    ok = (std::fclose(f) == 0) && ok;
+    if (!ok || std::rename(tmp.c_str(), ruta.c_str()) != 0) {
+        const int e = errno;
+        std::remove(tmp.c_str());
+        errno = e;
+        return false;
+    }
+    return true;
+}
 
 const char* const MSG_ERR_MOVIMIENTO =
     "ERROR: no se puede configurar con el carro en movimiento. Presione STOP primero.";
@@ -271,10 +375,14 @@ class Enlace {
 public:
     Enlace(BusI2C& bus, Mensajes& msg) : bus_(bus), msg_(msg) {}
 
-    void configPorDefecto(uint8_t color, uint8_t bif)
+    /* Archivo de configuracion y valores de fabrica (si el archivo no existe y el STM32
+     * no tiene colores/bifurcacion). Devuelve true si se cargo el archivo. */
+    bool usarConfig(const std::string& ruta, const ConfigCarro& defecto)
     {
-        cfgColorDeseada_ = color;
-        cfgBifDeseada_ = bif;
+        rutaCfg_ = ruta;
+        cfg_ = defecto;
+        cfgDeArchivo_ = cargarConfig(ruta, cfg_);
+        return cfgDeArchivo_;
     }
 
     void tick(uint64_t now);
@@ -285,9 +393,9 @@ public:
     void pedirStop();
     void pedirConfig(uint8_t cmd);
     void pedirCalibracion(uint8_t cmd);  /* CMD_CAL_REINICIAR o CMD_CAL_MEDIR */
-    void pedirVelocidad(uint8_t niv);    /* 1..VEL_NIVELES; tambien en movimiento */
+    void pedirVelocidad(uint8_t niv);    /* 1..VEL_NIVELES; solo detenido */
     void cambiarVelocidad(int delta);    /* +1 / -1 nivel (teclas + y -) */
-    void pedirPid(uint8_t cmd);          /* CMD_PID_*; tambien en movimiento (salvo GUARDAR) */
+    void pedirPid(uint8_t cmd);          /* CMD_PID_*; solo detenido */
     void enviarStopAlSalir();
 
     /* Consultas para la pantalla */
@@ -296,6 +404,9 @@ public:
     bool     versionMala() const { return versionMala_; }
     bool     startBloqueado() const { return startBloqueado_; }
     const char* ultimaCausa() const { return ultCausa_; }
+    const std::string& rutaConfig() const { return rutaCfg_; }
+    bool     aplicandoConfig() const { return pendSync_ || comandoSync() != 0; }
+    bool     restauracionPausada() const { return syncPausada_; }
 
     /* Desde START hasta STOP (incluye START enviado sin confirmar): no se configura nada */
     bool enMarcha() const
@@ -320,6 +431,9 @@ private:
     void comandoConfirmado(uint8_t res);
     void comandoSinConfirmar();
     void procesarEstado(const estado_t& e, uint64_t now);
+    uint8_t comandoSync() const;        /* proximo comando para igualar el STM32 al archivo (0 = nada) */
+    void syncResultado(bool ok, uint8_t cmd, const char* causa);
+    void guardarCfg();                  /* escribe cfg_ en el archivo (avisa si falla) */
 
     BusI2C&   bus_;
     Mensajes& msg_;
@@ -341,11 +455,15 @@ private:
     std::vector<uint8_t> cola_;
     bool     stopPedido_ = false;       /* STOP no pasa por la cola: tiene prioridad   */
 
-    uint8_t  cfgColorDeseada_ = 0;      /* lo que eligio el usuario                    */
-    uint8_t  cfgBifDeseada_ = 0;
-    uint8_t  velDeseada_ = 0;           /* nivel elegido por el usuario (0 = el del STM32) */
-    bool     configReenviar_ = false;
-    bool     velReenviar_ = false;      /* mandar velDeseada_ (en cualquier estado)    */
+    ConfigCarro cfg_{};                 /* configuracion guardada en la Raspberry      */
+    std::string rutaCfg_;
+    bool     cfgDeArchivo_ = false;     /* cfg_ salio del archivo (si no, se toma del STM32) */
+    bool     cfgLista_ = false;         /* ya se sabe que configuracion imponer        */
+    bool     pendSync_ = false;         /* el comando pendiente es de restauracion     */
+    int      syncFallos_ = 0;
+    bool     syncPausada_ = false;
+    int      syncPasos_ = 0;            /* comandos de restauracion enviados en esta tanda */
+    uint8_t  velDeseada_ = 0;           /* ultimo nivel pedido (para sumar varias +/- seguidas) */
     bool     startBloqueado_ = false;   /* START elegido: no se puede repetir hasta STOP */
     uint64_t tCalPaso_ = 0;             /* cuando cambio el paso de calibracion        */
 };
@@ -419,6 +537,59 @@ void Enlace::avisosCalibracion(const estado_t& a, const estado_t& e)
     }
 }
 
+void Enlace::guardarCfg()
+{
+    if (guardarConfig(rutaCfg_, cfg_)) {
+        cfgDeArchivo_ = true;
+    } else {
+        msg_.poner(true, "ERROR: no se pudo guardar la configuracion en %s (%s).",
+                   rutaCfg_.c_str(), std::strerror(errno));
+    }
+}
+
+/* Proximo comando para que el STM32 quede igual que el archivo, de a uno por vez.
+ * Solo con el carro detenido (IDLE o calibrando): en movimiento el STM32 los rechaza. */
+uint8_t Enlace::comandoSync() const
+{
+    if (!cfgLista_ || syncPausada_ || versionMala_ || stopPedido_ || startBloqueado_) return 0;
+    if (st_.estado != EST_IDLE && st_.estado != EST_CALIBRACION) return 0;
+
+    if (cmd_es_color(cfg_.color) && st_.cfg_color != cfg_.color) return cfg_.color;
+    if (cmd_es_bif(cfg_.bif) && st_.cfg_bif != cfg_.bif)       return cfg_.bif;
+    if (vel_nivel_valido(cfg_.vel) && st_.vel_nivel != cfg_.vel) return vel_cmd(cfg_.vel);
+
+    const bool activo = (st_.banderas & BAN_PID_ACTIVO) != 0;
+    if (activo != cfg_.pidActivo) return cfg_.pidActivo ? CMD_PID_ACTIVAR : CMD_PID_DESACTIVAR;
+
+    /* Kp, Ki y Kd: el protocolo solo tiene +/- un paso; solo si falta al menos un paso */
+    const int dkp = static_cast<int>(cfg_.kp) - static_cast<int>(st_.kp);
+    const int dki = static_cast<int>(cfg_.ki) - static_cast<int>(st_.ki);
+    const int dkd = static_cast<int>(cfg_.kd) - static_cast<int>(st_.kd);
+    if (dkp >=  static_cast<int>(PID_PASO_KP)) return CMD_PID_KP_MAS;
+    if (dkp <= -static_cast<int>(PID_PASO_KP)) return CMD_PID_KP_MENOS;
+    if (dki >=  static_cast<int>(PID_PASO_KI)) return CMD_PID_KI_MAS;
+    if (dki <= -static_cast<int>(PID_PASO_KI)) return CMD_PID_KI_MENOS;
+    if (dkd >=  static_cast<int>(PID_PASO_KD)) return CMD_PID_KD_MAS;
+    if (dkd <= -static_cast<int>(PID_PASO_KD)) return CMD_PID_KD_MENOS;
+    return 0;
+}
+
+/* Resultado de un comando de restauracion: si el STM32 rechaza varios seguidos, se deja
+ * de insistir (si no, quedaria mandando lo mismo para siempre) */
+void Enlace::syncResultado(bool ok, uint8_t cmd, const char* causa)
+{
+    pendSync_ = false;
+    if (ok) {
+        syncFallos_ = 0;
+        return;
+    }
+    if (++syncFallos_ >= SYNC_FALLOS_MAX) {
+        syncPausada_ = true;
+        msg_.poner(true, "ERROR: el STM32 no acepta la configuracion guardada (%s: %s). "
+                         "Cambie la configuracion desde SETTINGS para reintentar.", cmd_nombre(cmd), causa);
+    }
+}
+
 void Enlace::enviarPendiente(uint64_t now)
 {
     pendEnvios_++;
@@ -430,6 +601,7 @@ void Enlace::enviarPendiente(uint64_t now)
 
 void Enlace::iniciarEnvio(uint8_t cmd, uint64_t now)
 {
+    pendSync_ = false;                       /* quien restaura lo vuelve a marcar */
     pendCmd_ = cmd;
     pendSeq_ = seqSiguiente();
     cmd_armar(pendTrama_.data(), pendSeq_, cmd);
@@ -442,6 +614,15 @@ void Enlace::comandoConfirmado(uint8_t res)
 {
     const uint8_t c = pendCmd_;
     pendActivo_ = false;
+
+    if (pendSync_) {                             /* restauracion: sin mensajes por cada paso */
+        syncResultado(res == RES_OK, c, resultado_nombre(res));
+        return;
+    }
+    if (res == RES_OK && c != CMD_START && c != CMD_STOP) {
+        syncPausada_ = false;                    /* un cambio del usuario rehabilita la restauracion */
+        syncFallos_ = 0;
+    }
 
     if (c == CMD_START) {
         if (res == RES_OK) {
@@ -460,9 +641,11 @@ void Enlace::comandoConfirmado(uint8_t res)
         msg_.poner(false, "STOP confirmado: carro detenido.");
     } else if (cmd_es_color(c) || cmd_es_bif(c)) {
         if (res == RES_OK) {
-            if (cmd_es_color(c)) cfgColorDeseada_ = c;
-            else                 cfgBifDeseada_ = c;
-            msg_.poner(false, "Configuracion aplicada: %s (0x%02X).", cmd_nombre(c), c);
+            if (cmd_es_color(c)) cfg_.color = c;
+            else                 cfg_.bif = c;
+            msg_.poner(false, "Configuracion aplicada y guardada en la Raspberry: %s (0x%02X).",
+                       cmd_nombre(c), c);
+            guardarCfg();
         } else if (res == RES_ERR_ESTADO) {
             msg_.poner(true, "%s", MSG_ERR_MOVIMIENTO);
         } else {
@@ -470,23 +653,34 @@ void Enlace::comandoConfirmado(uint8_t res)
         }
     } else if (cmd_es_vel(c)) {
         const uint8_t n = vel_nivel_de_cmd(c);
-        if (res == RES_OK)
-            msg_.poner(false, "Velocidad aplicada: nivel %u/%u (%u %% de la base).",
+        if (res == RES_OK) {
+            cfg_.vel = n;
+            msg_.poner(false, "Velocidad aplicada y guardada: nivel %u/%u (%u %% de la base).",
                        static_cast<unsigned>(n), static_cast<unsigned>(VEL_NIVELES),
                        static_cast<unsigned>(vel_nivel_pct(n)));
-        else if (res == RES_ERR_ESTADO)
-            msg_.poner(true, "%s", MSG_ERR_MOVIMIENTO);
-        else
-            msg_.poner(true, "ERROR: velocidad rechazada (%s). El firmware del STM32 debe ser v0x05 o mas nuevo.",
-                       resultado_nombre(res));
+            guardarCfg();
+        } else {
+            velDeseada_ = cfg_.vel;              /* volver al nivel guardado */
+            if (res == RES_ERR_ESTADO)
+                msg_.poner(true, "%s", MSG_ERR_MOVIMIENTO);
+            else
+                msg_.poner(true, "ERROR: velocidad rechazada (%s). El firmware del STM32 debe ser v0x05 o mas nuevo.",
+                           resultado_nombre(res));
+        }
     } else if (cmd_es_pid(c)) {
         if (res == RES_OK) {
+            /* st_ es la trama que confirmo el comando: ya trae los valores nuevos */
+            cfg_.pidActivo = (st_.banderas & BAN_PID_ACTIVO) != 0;
+            cfg_.kp = st_.kp;
+            cfg_.ki = st_.ki;
+            cfg_.kd = st_.kd;
             if (c == CMD_PID_GUARDAR)
-                msg_.poner(false, "PID guardado en la flash del STM32: se usa en los proximos encendidos.");
+                msg_.poner(false, "PID guardado en la Raspberry (%s).", rutaCfg_.c_str());
             else if (c == CMD_PID_ACTIVAR || c == CMD_PID_DESACTIVAR)
-                msg_.poner(false, "PID %s.", c == CMD_PID_ACTIVAR ? "ACTIVADO" : "DESACTIVADO (correcciones de antes)");
+                msg_.poner(false, "PID %s y guardado.", c == CMD_PID_ACTIVAR ? "ACTIVADO" : "DESACTIVADO (correcciones de antes)");
             else
-                msg_.poner(false, "PID: %s aplicado.", cmd_nombre(c));
+                msg_.poner(false, "PID: %s aplicado y guardado en la Raspberry.", cmd_nombre(c));
+            guardarCfg();
         } else if (res == RES_ERR_ESTADO) {
             msg_.poner(true, "%s", MSG_ERR_MOVIMIENTO);
         } else {
@@ -512,6 +706,10 @@ void Enlace::comandoSinConfirmar()
 {
     const uint8_t c = pendCmd_;
     pendActivo_ = false;
+    if (pendSync_) {
+        syncResultado(false, c, "sin confirmacion");
+        return;
+    }
     msg_.poner(true, "ERROR: el STM32 no confirmo %s tras %d intentos.", cmd_nombre(c), MAX_ENVIOS);
     if (c == CMD_START) startBloqueado_ = false;
     if (c == CMD_STOP)  stopPedido_ = true;      /* STOP se sigue intentando siempre */
@@ -526,10 +724,11 @@ void Enlace::procesarEstado(const estado_t& e, uint64_t now)
 
         /* Reinicio del STM32: pierde la config o LAST_SEQ vuelve a 0 */
         if ((st_.cfg_color && !e.cfg_color) || (st_.ult_seq && !e.ult_seq)) {
-            velReenviar_ = true;            /* al reiniciar vuelve a VEL_NIVEL_DEFECTO */
-            msg_.poner(true, "AVISO: se detecto un reinicio del STM32; se reenvia la configuracion.");
-            configReenviar_ = true;
+            msg_.poner(true, "AVISO: se detecto un reinicio del STM32; se le vuelve a enviar la "
+                             "configuracion guardada en la Raspberry.");
             startBloqueado_ = false;
+            syncPausada_ = false;           /* reintentar la restauracion completa */
+            syncFallos_ = 0;
         } else {
             avisosCalibracion(st_, e);
         }
@@ -542,10 +741,20 @@ void Enlace::procesarEstado(const estado_t& e, uint64_t now)
     if (primera) {
         sincronizado_ = true;
         sigSeq_ = static_cast<uint8_t>(e.ult_seq >= 255u ? 1u : e.ult_seq + 1u);
-        if (e.cfg_color) cfgColorDeseada_ = e.cfg_color;    /* adoptar la config vigente */
-        if (e.cfg_bif)   cfgBifDeseada_ = e.cfg_bif;
-        if (!velDeseada_ && vel_nivel_valido(e.vel_nivel)) velDeseada_ = e.vel_nivel;
-        configReenviar_ = true;
+        if (!cfgDeArchivo_) {
+            /* Sin archivo (primera vez): se toma lo que tenga el STM32 y se crea el archivo.
+             * Colores y bifurcacion sin configurar en el STM32: quedan los de fabrica. */
+            if (cmd_es_color(e.cfg_color))     cfg_.color = e.cfg_color;
+            if (cmd_es_bif(e.cfg_bif))         cfg_.bif = e.cfg_bif;
+            if (vel_nivel_valido(e.vel_nivel)) cfg_.vel = e.vel_nivel;
+            cfg_.pidActivo = (e.banderas & BAN_PID_ACTIVO) != 0;
+            cfg_.kp = pidAjustar(e.kp, PID_PASO_KP, PID_MAX_KP);
+            cfg_.ki = pidAjustar(e.ki, PID_PASO_KI, PID_MAX_KI);
+            cfg_.kd = pidAjustar(e.kd, PID_PASO_KD, PID_MAX_KD);
+            guardarCfg();
+        }
+        cfgLista_ = true;
+        velDeseada_ = cfg_.vel;
         if (estado_en_movimiento(e.estado)) {
             stopPedido_ = true;
             msg_.poner(true, "AVISO: el carro ya se movia al conectar; se envia STOP por seguridad.");
@@ -554,22 +763,6 @@ void Enlace::procesarEstado(const estado_t& e, uint64_t now)
         } else {
             msg_.poner(false, "Comunicacion establecida con el STM32.");
         }
-    }
-
-    /* Reenviar la configuracion si el STM32 no la tiene (en IDLE o calibrando: el STM32
-     * acepta configuracion en los dos; asi, si arranca sin calibracion guardada, al
-     * terminar de calibrar ya tiene colores y bifurcacion y START funciona) */
-    if (configReenviar_ && (e.estado == EST_IDLE || e.estado == EST_CALIBRACION) &&
-        !pendActivo_ && cola_.empty()) {
-        if (e.cfg_color != cfgColorDeseada_) encolar(cfgColorDeseada_);
-        if (e.cfg_bif != cfgBifDeseada_)     encolar(cfgBifDeseada_);
-        configReenviar_ = false;
-    }
-
-    /* La velocidad se acepta en cualquier estado: se reenvia apenas haga falta */
-    if (velReenviar_ && !pendActivo_ && cola_.empty()) {
-        if (vel_nivel_valido(velDeseada_) && e.vel_nivel != velDeseada_) encolar(vel_cmd(velDeseada_));
-        velReenviar_ = false;
     }
 }
 
@@ -611,6 +804,18 @@ void Enlace::tick(uint64_t now)
         uint8_t c = cola_.front();
         cola_.erase(cola_.begin());
         iniciarEnvio(c, now);
+    } else if (sincronizado_ && leido) {
+        /* Nada del usuario pendiente: igualar el STM32 a la configuracion guardada */
+        const uint8_t c = comandoSync();
+        if (c) {
+            iniciarEnvio(c, now);
+            pendSync_ = true;
+            syncPasos_++;
+        } else if (syncPasos_ > 0) {
+            msg_.poner(false, "Configuracion guardada en la Raspberry aplicada al STM32 (%d comandos).",
+                       syncPasos_);
+            syncPasos_ = 0;
+        }
     }
 
     /* 3) HEARTBEAT si no se envio nada en 100 ms (no espera confirmacion) */
@@ -894,7 +1099,7 @@ const OpcionPid OPC_PID[] = {
     { CMD_PID_KD_MAS,    "Kd  +" },
     { CMD_PID_KD_MENOS,  "Kd  -" },
     { CMD_PID_FABRICA,   "Volver a los valores de fabrica" },
-    { CMD_PID_GUARDAR,   "Guardar en el STM32 (flash, solo detenido)" },
+    { CMD_PID_GUARDAR,   "Guardar en la Raspberry (ya se guarda solo con cada cambio)" },
     { CMD_PID_ACTIVAR,   "Activar / desactivar el PID" },   /* manda el que corresponda */
 };
 constexpr std::size_t N_OPC_PID = sizeof(OPC_PID) / sizeof(OPC_PID[0]);
@@ -1173,6 +1378,10 @@ void Interfaz::dibujar(uint64_t now)
             p("Colores      : (sin configurar)" FIN);
         if (e.cfg_bif) p("Bifurcacion  : [0x%02X] %s" FIN, e.cfg_bif, bif_nombre(e.cfg_bif));
         else           p("Bifurcacion  : (sin configurar)" FIN);
+        p("Config Pi    : %s%s" NORM_T FIN, enlace_.rutaConfig().c_str(),
+          enlace_.restauracionPausada() ? ROJO_T "   [no se pudo aplicar al STM32]"
+          : enlace_.aplicandoConfig()   ? AMAR_T "   [aplicando al STM32...]"
+                                        : VERDE_T "   [aplicada]");
     }
     p("----------------------------------------------------------------------" FIN);
 
@@ -1284,7 +1493,7 @@ void Interfaz::dibujarPid(const estado_t& e)
     p(FIN);
     p("    Como ajustar: Ki y Kd en 0, subir Kp hasta que siga bien las curvas (si zigzaguea," FIN);
     p("    bajarlo un poco); despues subir Kd hasta que deje de zigzaguear (si tiembla, bajarlo);" FIN);
-    p("    Ki al final y chico, solo si en las rectas queda corrido. Luego \"Guardar\"." FIN);
+    p("    Ki al final y chico, solo si en las rectas queda corrido. Cada cambio queda guardado." FIN);
 }
 
 void Interfaz::dibujarCalibracion(const estado_t& e, const char* avisoCfg)
@@ -1344,15 +1553,22 @@ void Interfaz::dibujarCalibracion(const estado_t& e, const char* avisoCfg)
 class Aplicacion {
 public:
     bool abrirBus(const std::string& dev) { return bus_.abrir(dev); }
+    void rutaConfig(const std::string& r) { rutaCfg_ = r; }
 
     int ejecutar()
     {
         terminal_.modoCrudo();
         escribirStdout("\033[2J\033[?25l");             /* limpiar pantalla, ocultar cursor */
 
-        enlace_.configPorDefecto(CMD_COL_FRE_RET_VEL,   /* por defecto si el STM32 no tiene config */
-                                 CMD_BIF_SENSADO);
-        msgs_.poner(false, "Conectando con el STM32...");
+        ConfigCarro fabrica;                            /* solo si no hay archivo y el STM32 */
+        fabrica.color = CMD_COL_FRE_RET_VEL;            /* tampoco tiene configuracion       */
+        fabrica.bif   = CMD_BIF_SENSADO;
+        fabrica.vel   = VEL_NIVEL_DEFECTO;
+        if (enlace_.usarConfig(rutaCfg_, fabrica))
+            msgs_.poner(false, "Configuracion cargada de %s. Conectando con el STM32...", rutaCfg_.c_str());
+        else
+            msgs_.poner(false, "Sin %s: se creara con la configuracion del STM32. Conectando...",
+                        rutaCfg_.c_str());
 
         uint64_t proxTick = reloj::ahoraMs(), proxDibujo = 0;
         while (!g_senal && !interfaz_.quiereSalir()) {
@@ -1389,6 +1605,7 @@ public:
     }
 
 private:
+    std::string rutaCfg_ = "carro_config.txt";
     /* El orden importa: el bus se destruye (cierra) al final */
     BusI2C   bus_;
     Mensajes msgs_;
@@ -1403,16 +1620,33 @@ private:
 /* ============================================================================
  * 8. main
  * ==========================================================================*/
+/* carro_config.txt en la misma carpeta que el ejecutable (asi no depende de desde
+ * donde se lance el programa) */
+static std::string rutaConfigPorDefecto()
+{
+    char exe[PATH_MAX];
+    const ssize_t n = ::readlink("/proc/self/exe", exe, sizeof exe - 1);
+    if (n <= 0) return "carro_config.txt";
+    exe[n] = '\0';
+    std::string dir(exe);
+    const std::size_t barra = dir.rfind('/');
+    return (barra == std::string::npos) ? "carro_config.txt"
+                                        : dir.substr(0, barra + 1) + "carro_config.txt";
+}
+
 int main(int argc, char** argv)
 {
     std::string dev = "/dev/i2c-1";
+    std::string cfg = rutaConfigPorDefecto();
 
     for (int i = 1; i < argc; i++) {
         const std::string arg = argv[i];
         if (arg == "--bus" && i + 1 < argc) {
             dev = argv[++i];
+        } else if (arg == "--config" && i + 1 < argc) {
+            cfg = argv[++i];
         } else {
-            std::cerr << "Uso: " << argv[0] << " [--bus /dev/i2c-N]\n";
+            std::cerr << "Uso: " << argv[0] << " [--bus /dev/i2c-N] [--config archivo]\n";
             return 2;
         }
     }
@@ -1425,6 +1659,7 @@ int main(int argc, char** argv)
     sigaction(SIGHUP, &sa, nullptr);
 
     Aplicacion app;
+    app.rutaConfig(cfg);
     if (!app.abrirBus(dev)) {
         const int e = errno;
         std::cerr << "No se pudo abrir " << dev << ": " << BusI2C::explicarErrno(e) << "\n";
