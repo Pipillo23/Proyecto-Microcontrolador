@@ -240,20 +240,23 @@ volatile unsigned long t_sin_linea = 0;         // desde cuándo ningún sensor 
 #define LOG_MOTORES 1
 
 // RETROCESO SIGUIENDO LA LÍNEA (verde = retroceder T_REVERSA_MS).
-// Con los sensores ADELANTE no se puede seguir la línea hacia atrás mirando los sensores:
-// es como empujar un carrito de supermercado desde adelante, cada corrección lo tuerce
-// más (se probó y era inestable). En cambio, el carro DESANDA su propio camino: mientras
-// avanza siguiendo la línea, cada 5 ms (TIM1) guarda en una memoria lo que hacían los
-// motores. Al retroceder, repite esos mismos movimientos al revés y en orden inverso, así
-// que vuelve por el mismo camino por el que vino, que era sobre la línea.
-//   SEGUIR_EN_REVERSA 1 = desandar el camino ("REV_..." en el log).
-//   SEGUIR_EN_REVERSA 0 = retroceso recto a VEL_REVERSA, como antes.
-// Si la memoria se acaba antes de T_REVERSA_MS (p. ej. recién arrancó), sigue recto a VEL_REVERSA.
+// Sin memoria del camino: retrocede mirando los IR, con la lógica de corrección INVERTIDA.
+// Avanzando, si la línea está a la derecha acelera la rueda IZQUIERDA (izq = v + u,
+// der = v - u). En reversa los sensores van atrás del eje, así que para llevarlos hacia la
+// línea hay que acelerar la reversa de la rueda del MISMO lado de la línea:
+//   izq = -(v - u), der = -(v + u)     (v = VEL_REVERSA, u = KP_REVERSA * e)
+//   Línea a la derecha (S4/S5) -> rueda DERECHA más rápido hacia atrás ("REV_LINEA_DER").
+//   Línea a la izquierda (S1/S2) -> rueda IZQUIERDA más rápido hacia atrás ("REV_LINEA_IZQ").
+// Si ningún IR ve la línea (p. ej. sobre un tape) mantiene la última corrección.
+//   SEGUIR_EN_REVERSA 1 = sigue la línea en reversa.
+//   SEGUIR_EN_REVERSA 0 = retroceso recto a VEL_REVERSA.
+// Si en reversa se tuerce de más, bajar KP_REVERSA; si no alcanza a corregir, subirlo.
 #define SEGUIR_EN_REVERSA 1
-const uint16_t N_HIST = 620;                   // 5 ms cada uno: un poco más de 3 s
-int16_t hist_izq[N_HIST], hist_der[N_HIST];    // velocidades guardadas / 2 (con signo: el PID gira en el lugar)
-volatile uint16_t hist_fin = 0;                // próxima posición a escribir
-volatile uint16_t hist_n   = 0;                // cuántas hay guardadas
+const uint16_t KP_REVERSA = 600;               // 6.00 (centésimas, misma escala que Kp)
+volatile int32_t rev_e = 0;                    // último error visto en reversa
+const char* const ST_REV_RECTO = "REV_RECTO";
+const char* const ST_REV_IZQ   = "REV_LINEA_IZQ";
+const char* const ST_REV_DER   = "REV_LINEA_DER";
 
 // Temporizadores de un disparo: TIM3 = fin de la acción, TIM4 = fin de la bifurcación.
 // TIM2 sigue dedicado al PWM. Reloj de 72 MHz / 36000 = 2 kHz (0.5 ms), máximo 32 s.
@@ -557,6 +560,7 @@ uint8_t ir_bits();
 void pid_seguir(uint8_t ir, uint8_t n);
 void pid_calcular(uint8_t ir, uint8_t n, bool reiniciar);
 void pid_terminar_curva(int32_t e);
+void reversa_seguir();
 uint8_t pid_comando(uint8_t cmd);
 bool pid_cargar();
 void pid_imprimir();
@@ -992,8 +996,11 @@ void loop() {
 // y las ISR de los temporizadores, para recalcular la salida sin esperar un cambio de pin.
 void ISR_Linea() {
   uint8_t est = estado;
-  // Solo sigue la línea avanzando. En el retroceso de 3 s (EST_ACT_REVERSA) no hace nada:
-  // los motores quedaron en reversa recta en iniciar_accion y los sensores no los cambian.
+#if SEGUIR_EN_REVERSA
+  // Retroceso de T_REVERSA_MS (verde): sigue la línea hacia atrás con la lógica invertida
+  if (est == EST_ACT_REVERSA) { reversa_seguir(); return; }
+#endif
+  // Fuera de eso, solo sigue la línea avanzando
   if (est != EST_RUN && est != EST_BIFURCACION) return;
 
   int s1 = digitalRead(IR_S1);
@@ -1306,8 +1313,13 @@ void iniciar_accion(uint8_t acc) {
   } else {                                         // ACC_RETROCEDER
     estado = EST_ACT_REVERSA;
     ignorar_segmentos = 1;                         // al volver se pasa otra vez por este segmento
-    set_motors(-(int32_t)VEL_REVERSA, -(int32_t)VEL_REVERSA, "RETROCEDE");   // en <= 5 ms ISR_Tick
-    temporizador_iniciar(TIM_ACCION, T_REVERSA_MS);  // empieza a desandar (SEGUIR_EN_REVERSA)
+#if SEGUIR_EN_REVERSA
+    rev_e = 0;                                     // sin línea al empezar: recto hacia atrás
+    ISR_Linea();                                   // empieza ya a seguir la línea en reversa
+#else
+    set_motors(-(int32_t)VEL_REVERSA, -(int32_t)VEL_REVERSA, "RETROCEDE");
+#endif
+    temporizador_iniciar(TIM_ACCION, T_REVERSA_MS);
   }
   interrupts();
   Consola.print(F("[ACCION] ")); Consola.println(accion_nombre(acc));
@@ -1378,30 +1390,7 @@ void ISR_Tick() {
   color_consultar = true;
 #endif
   pid_toca = true;                       // el PID se recalcula una vez por tick (5 ms)
-  ISR_Linea();                           // solo actúa en RUN o BIFURCACION
-#if SEGUIR_EN_REVERSA
-  {
-    uint8_t est_t = estado;
-    if (est_t == EST_RUN || est_t == EST_BIFURCACION) {
-      // Avanzando: guardar lo que hacen los motores (para poder desandarlo)
-      hist_izq[hist_fin] = (int16_t)(vel_izq / 2);
-      hist_der[hist_fin] = (int16_t)(vel_der / 2);
-      hist_fin = (uint16_t)((hist_fin + 1) % N_HIST);
-      if (hist_n < N_HIST) hist_n++;
-    } else if (est_t == EST_ACT_REVERSA) {
-      // Retrocediendo: repetir lo guardado al revés, empezando por lo más reciente
-      if (hist_n) {
-        hist_fin = (uint16_t)((hist_fin + N_HIST - 1) % N_HIST);
-        hist_n--;
-        int32_t vi = 2 * (int32_t)hist_izq[hist_fin], vd = 2 * (int32_t)hist_der[hist_fin];
-        const char* st = (vi == vd) ? "REV_RECTO" : (vi < vd) ? "REV_DESHACE_IZQ" : "REV_DESHACE_DER";
-        set_motors(-vi, -vd, st);
-      } else {
-        set_motors(-(int32_t)VEL_REVERSA, -(int32_t)VEL_REVERSA, "RETROCEDE");
-      }
-    }
-  }
-#endif
+  ISR_Linea();                           // RUN, BIFURCACION y el retroceso siguiendo la línea
   // Frenado o retrocediendo: el cruce armado no vence (se cruza al seguir avanzando)
   if (tape_fase == 1 && estado != EST_RUN && estado != EST_BIFURCACION) t_tape_armado = millis();
   // Azul pendiente: acelerar cuando los IR terminaron de cruzar el tape
@@ -2003,10 +1992,6 @@ void arrancar() {
   ext_desde_centro = false;
   ignorar_segmentos = 0;
   colores_vuelta = 0;                             // cada recorrido empieza con los 3 colores
-#if SEGUIR_EN_REVERSA
-  hist_n = 0;                                     // camino nuevo: se borra lo guardado
-  hist_fin = 0;
-#endif
   bif_armada = true;
   t_dos_ramas = 0;
   t_una_rama = 0;
@@ -2102,6 +2087,26 @@ void pid_terminar_curva(int32_t e) {
 // Recalcula una vez por tick de 5 ms (pid_toca); entre ticks reaplica la última salida.
 // Si antes los motores los manejaba otra regla (arranque, tape, bifurcación...), empieza
 // de cero: sin I acumulado ni derivada vieja.
+// Retroceso siguiendo la línea (lo llama ISR_Linea en EST_ACT_REVERSA). Lógica invertida
+// respecto de avanzar: la rueda del lado de la línea va más rápido hacia atrás.
+void reversa_seguir() {
+  static const int32_t PESO[5] = { -2000, -1000, 0, 1000, 2000 };
+  const uint8_t ir = ir_bits();
+  int32_t suma = 0;
+  uint8_t n = 0;
+  for (uint8_t i = 0; i < 5; i++) if (ir & (1u << i)) { suma += PESO[i]; n++; }
+  if (n > 0) rev_e = suma / n;                 // sin línea: mantiene la última corrección
+  const int32_t e = rev_e;
+  const int32_t v = VEL_REVERSA;
+  const int32_t u = (int32_t)KP_REVERSA * e / (int32_t)PID_ESCALA_KP;
+  int32_t izq = v - u, der = v + u;            // avanzando sería v + u y v - u
+  if (izq < 0) izq = 0;
+  if (izq > PWM_MAX) izq = PWM_MAX;
+  if (der < 0) der = 0;
+  if (der > PWM_MAX) der = PWM_MAX;
+  set_motors(-izq, -der, e == 0 ? ST_REV_RECTO : e > 0 ? ST_REV_DER : ST_REV_IZQ);
+}
+
 void pid_seguir(uint8_t ir, uint8_t n) {
   const char* st = (const char*)motor_state;
   bool venia = (st == ST_PID || st == ST_PID_C_IZQ || st == ST_PID_C_DER);
