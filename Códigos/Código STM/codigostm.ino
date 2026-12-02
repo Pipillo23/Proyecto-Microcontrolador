@@ -23,8 +23,8 @@ const int IN3 = PA3;   // PWM (TIM2 CH4) - motor derecho
 const int IN4 = PA4;   // dirección motor derecho (LOW adelante / HIGH reversa)
 
 // Seguidor de Pista (5 Canales: S1 izq. extremo ... S5 der. extremo)
-const int IR_S1 = PB14;
-const int IR_S2 = PA7;
+const int IR_S1 = PB15;
+const int IR_S2 = PB14;
 const int IR_S3 = PB12;
 const int IR_S4 = PB13;
 const int IR_S5 = PA10;
@@ -54,7 +54,7 @@ inline int leer_s5() {
 
 // --- Velocidades (PWM en IN1 e IN3, 0 a PWM_MAX) ---
 const uint16_t PWM_MAX  = 65535;
-const uint16_t VEL_BASE = 18750;
+const uint16_t VEL_BASE = 18750;      // antes 18750 (x2.4)
 const uint16_t VEL_CORR = 0;
 const uint16_t VEL_GIRO = 0;
 // Al corregir (S2/S4) el motor que sigue encendido baja a este porcentaje de la
@@ -64,7 +64,7 @@ const uint8_t  PCT_GIRO = 80;
 const uint8_t  N_MANCHA = 4;
 const uint16_t VEL_RAPIDA  = VEL_BASE*1.5;   // velocidad de la acción "cambio de velocidad"
 const unsigned long T_RAPIDO_MS = 1000;       // cuánto dura la velocidad rápida; después vuelve a VEL_BASE
-const uint16_t VEL_REVERSA = 14000;   // velocidad del retroceso de 3 s
+const uint16_t VEL_REVERSA = 14000;   // antes 14000 (x2.4)
 
 // --- Niveles de velocidad (protocolo v0x05): la Pi elige 1..9 = 60 %..140 % de VEL_BASE ---
 volatile uint8_t vel_nivel = VEL_NIVEL_DEFECTO;
@@ -78,7 +78,8 @@ volatile uint8_t vel_nivel = VEL_NIVEL_DEFECTO;
 //   Ningún sensor: durante T_HUECO_MS se mantiene el último e (la cinta pasa entre dos
 //   sensores); después se toma la línea como perdida hacia el último lado (±E_PERDIDA).
 // Corrección u = Kp*e + Ki*suma(e) + Kd*(cambio de e)   [ver escalas en protocolo.h]
-//   Avanzando: motor izquierdo = v + u, motor derecho = v - u (sin reversa, 0..PWM_MAX).
+//   Avanzando: motor izquierdo = v + u, motor derecho = v - u. Si la línea está en S2 o S4,
+//   la rueda interior va en reversa para corregir más rápido (ver INVERTIR_RUEDA_INTERIOR).
 //   D se calcula sobre e filtrado y en una ventana de N_DERIV ticks (30 ms): con 5
 //   sensores digitales e cambia a saltos, y la derivada de un solo tick sería un pico.
 //   I con anti-saturación: tope ±I_MAX, se descarga cuando la línea está centrada y no
@@ -88,7 +89,7 @@ volatile uint8_t vel_nivel = VEL_NIVEL_DEFECTO;
 //   (una rueda adelante y la otra atrás, entre VEL_GIRO_MIN y VEL_GIRO_MAX según el PID)
 //   hasta que |e| <= E_CENTRADO (solo S3 ve la línea). Recién ahí sigue avanzando.
 //   En el log: "PID" avanzando, "PID_CENTRA_IZQ"/"PID_CENTRA_DER" girando en el lugar.
-// Kp, Ki y Kd se cambian desde la Pi (CMD_PID_*), y se pueden grabar en la flash.
+// Kp, Ki y Kd se cambian desde la Pi (CMD_PID_*) y se graban solos en la flash.
 // Con el PID desactivado (USAR_PID 0 o CMD_PID_DESACTIVAR) sigue la línea como antes.
 // Las bifurcaciones, el cruce del tape y las manchas se manejan igual que antes.
 #define USAR_PID 1                             // estado al encender (la Pi lo puede cambiar)
@@ -99,8 +100,24 @@ const int32_t  E_PERDIDA   = 2500;             // e cuando se perdió la línea
 const int32_t  E_CURVA     = 1500;             // |e| desde el que gira en el lugar
 const int32_t  E_CENTRADO  = 250;              // |e| para volver a avanzar (solo S3)
 const unsigned long T_HUECO_MS = 80;           // cinta entre dos sensores: mantener e
-const int32_t  VEL_GIRO_MIN = 14000;           // giro en el lugar: mínimo (motores débiles)
-const int32_t  VEL_GIRO_MAX = 22000;           // giro en el lugar: máximo
+const int32_t  VEL_GIRO_MIN = 14000;  // antes 14000
+const int32_t  VEL_GIRO_MAX = 22000;  // antes 22000
+// RUEDA INTERIOR EN REVERSA AL CORREGIR (PID avanzando)
+//   Si la línea quedó en S2 o en S4 (|e| >= E_INVERTIR), la rueda del lado hacia el que hay
+//   que girar va hacia ATRÁS a VEL_INV_CORR, en vez de solo frenar: el carro corrige más
+//   rápido. La otra rueda sigue con v + |u|.
+//   Línea a la derecha (S4)  -> rueda DERECHA en reversa  -> gira a la derecha.
+//   Línea a la izquierda (S2) -> rueda IZQUIERDA en reversa -> gira a la izquierda.
+//   INVERTIR_RUEDA_INTERIOR 0 = como antes (la rueda interior baja hasta 0, sin reversa).
+#define INVERTIR_RUEDA_INTERIOR 1
+const int32_t  E_INVERTIR   = 1000;            // S2 o S4 solos (S2+S3 o S3+S4 = 500: no invierte)
+const int32_t  VEL_INV_CORR = 14000;           // reversa de la rueda interior (vence la zona muerta)
+// SALIDA DE CURVA MÁS LENTA
+//   Al terminar de girar en el lugar (PID_CENTRA_IZQ/DER), avanza a PCT_SALIDA_CURVA % de la
+//   velocidad durante T_SALIDA_CURVA_MS: endereza en menos distancia y el sensor de color
+//   alcanza a leer el segmento que está después de la curva. PCT_SALIDA_CURVA 100 = como antes.
+const unsigned long T_SALIDA_CURVA_MS = 250;
+const uint8_t  PCT_SALIDA_CURVA  = 60;
 const int32_t  I_MAX        = 150000;          // tope de la suma del término I
 const uint8_t  N_DERIV      = 6;               // ventana de la derivada (6 x 5 ms = 30 ms)
 volatile bool     pid_activo = USAR_PID;
@@ -111,11 +128,33 @@ volatile int32_t  pid_e = 0, pid_u = 0, pid_i = 0, pid_ef = 0;
 int32_t           pid_hist[N_DERIV];
 uint8_t           pid_hi = 0;
 volatile unsigned long pid_t_linea = 0;        // última vez que algún sensor vio la línea
+volatile unsigned long t_fin_curva = 0;        // cuándo terminó el último giro en el lugar (0 = nunca)
 const char* const ST_PID         = "PID";
 const char* const ST_PID_C_IZQ   = "PID_CENTRA_IZQ";
 const char* const ST_PID_C_DER   = "PID_CENTRA_DER";
 const uint16_t DIR_PID_MAGICO = 0x60;          // flash: Kp, Ki, Kd en 0x61..0x63
 const uint16_t PID_MAGICO     = 0x51D0;
+
+// --- Configuración guardada en la flash/EEPROM emulada (se carga sola al encender) ---
+// TODA la configuración se graba sola apenas cambia (con el carro detenido) y se vuelve
+// a cargar en cada encendido, así que no hay que configurar nada otra vez:
+//   - acciones de los colores (cfg_color) y bifurcación (cfg_bif)
+//   - nivel de velocidad y PID activo/desactivado
+//   - Kp, Ki y Kd (cada +/- de la Pi o del Monitor Serie; "Guardar" ya no hace falta)
+//   - calibración del sensor de color (al terminar los 5 pasos)
+// Direcciones virtuales: 0x10..0x26 calibración, 0x60 mágico PID + 0x61..0x63 Kp/Ki/Kd,
+// 0x70 mágico config + 0x71 colores, 0x72 bifurcación, 0x73 nivel vel, 0x74 PID activo.
+// Cada valor se valida al cargarlo. Subir el programa con el ST-Link NO borra estas
+// páginas mientras el programa ocupe menos de 62 KB (ver FLASH_CAL_PAG0).
+const uint16_t DIR_CFG_MAGICO = 0x70;
+const uint16_t CFG_MAGICO     = 0xC0F6;
+
+// ¿Quién guarda la configuración (colores, bifurcación, velocidad, PID activo, Kp/Ki/Kd)?
+//   0 = la Raspberry (carro_config.txt): el STM32 arranca con los valores de fábrica y la
+//       Pi le manda lo guardado al conectarse. El STM32 NO graba ni lee esto de la flash.
+//   1 = el STM32 en su flash (como antes).
+// La calibración del sensor de color se sigue guardando en la flash del STM32 siempre.
+#define GUARDAR_CONFIG_EN_STM32 0
 
 // --- Acciones por color y bifurcación (se temporizan con TIM3 y TIM4, por interrupción) ---
 // Cada color (R, G, B) tiene una acción según cfg_color (CMD_COL_* de protocolo.h):
@@ -320,7 +359,7 @@ TwoWire WireColor(2);            // I2C2 por hardware con la librería Wire (com
 // termina la velocidad rápida y el puente, porque no queda otro temporizador libre.
 #define COLOR_POR_INTERRUPCION 0
 const int COLOR_INT = PA8;       // INT del TCS34725 (solo con COLOR_POR_INTERRUPCION 1): open-drain,
-                                 // activo en bajo. EXTI8 no choca con los IR (EXTI 0, 9, 12, 13 y 14)
+                                 // activo en bajo. EXTI8 no choca con los IR (EXTI 10, 12, 13, 14 y 15)
 const unsigned long T_RESPALDO_COLOR_MS = 100;
 const unsigned long T_TICK_MS           = 5;     // período de TIM1 (base de tiempo)
 #define TIM_TICK TIMER1                          // TIM1 (TIM2 PWM, TIM3 acciones, TIM4 bifurcación)
@@ -517,10 +556,12 @@ bool linea_perdida();
 uint8_t ir_bits();
 void pid_seguir(uint8_t ir, uint8_t n);
 void pid_calcular(uint8_t ir, uint8_t n, bool reiniciar);
+void pid_terminar_curva(int32_t e);
 uint8_t pid_comando(uint8_t cmd);
-bool pid_guardar();
 bool pid_cargar();
 void pid_imprimir();
+bool cfg_guardar();
+bool cfg_cargar();
 uint16_t vel_normal();
 uint16_t vel_rapida();
 void aplicar_nivel_vel();
@@ -550,11 +591,11 @@ void setup() {
   // Con pull-up interno: si el módulo seguidor está sin alimentar (solo USB, sin batería)
   // los pines no quedan al aire. Al aire, el ruido dispara las interrupciones CHANGE sin
   // parar y el USB deja de atenderse. Con el módulo alimentado, su salida manda sobre el pull-up.
-  pinMode(IR_S1, INPUT_PULLUP);
-  pinMode(IR_S2, INPUT_PULLUP);
-  pinMode(IR_S3, INPUT_PULLUP);
-  pinMode(IR_S4, INPUT_PULLUP);
-  pinMode(IR_S5, INPUT_PULLUP);
+  pinMode(IR_S1, INPUT_PULLDOWN);
+  pinMode(IR_S2, INPUT_PULLDOWN);
+  pinMode(IR_S3, INPUT_PULLDOWN);
+  pinMode(IR_S4, INPUT_PULLDOWN);
+  pinMode(IR_S5, INPUT_PULLDOWN);
 
   // ¿Hay una compu en el USB? (los motores ya están detenidos mientras se espera)
   unsigned long t_usb = millis();
@@ -603,12 +644,22 @@ void setup() {
   EEPROM.PageBase1 = FLASH_CAL_PAG1;
   EEPROM.PageSize  = FLASH_CAL_TAM;
   flash_ok = (EEPROM.init() == EEPROM_OK);
+  if (!flash_ok) Consola.println(F("[FLASH] ERROR: no se pudo iniciar la EEPROM emulada: la configuración NO se guardará."));
 
   // Calibración del color: se carga la guardada (aunque el sensor todavía no haya
   // respondido: se usará cuando se recupere). Si no hay, se calibra y se guarda al final.
+#if !GUARDAR_CONFIG_EN_STM32
+  Consola.println(F("[CONFIG] La configuración la guarda la Raspberry: se aplica cuando se conecte."));
+#endif
   if (pid_cargar()) Consola.print(F("[PID] Valores cargados de la flash: "));
   else              Consola.print(F("[PID] Valores de fábrica: "));
   pid_imprimir();
+
+  // Configuración (colores, bifurcación, velocidad, PID activo): la última guardada
+  if (cfg_cargar()) Consola.print(F("[CONFIG] Cargada de la flash: "));
+  else              Consola.print(F("[CONFIG] No hay configuración guardada: "));
+  imprimir_config();
+  vel_avance = vel_normal();                     // con el nivel de velocidad cargado
 
   if (cal_cargar()) {
     cal_valida = true;
@@ -656,7 +707,7 @@ void setup() {
 #endif
 
   // --- Interrupciones externas por cambio en los pines del seguidor ---
-  // Cada sensor usa su propia línea EXTI (14, 0, 12, 13 y 9), así que no chocan.
+  // Cada sensor usa su propia línea EXTI (15, 14, 12, 13 y 10), así que no chocan.
   // S5 solo si USAR_S5 es 1.
   // CHANGE: entra tanto cuando un sensor ve la línea como cuando la deja de ver.
   // Timer2 queda dedicado al PWM de los motores.
@@ -736,7 +787,7 @@ void loop() {
                     (c == 'E') ? CMD_PID_KD_MAS : (c == 'D') ? CMD_PID_KD_MENOS :
                     (c == 'K') ? CMD_PID_FABRICA : (c == 'g') ? CMD_PID_GUARDAR :
                     (pid_activo ? CMD_PID_DESACTIVAR : CMD_PID_ACTIVAR);
-      if (pid_comando(cmd) != RES_OK) Consola.println(F("[PID] Para guardar, el carro tiene que estar detenido."));
+      if (pid_comando(cmd) != RES_OK) Consola.println(F("[PID] Con el carro en movimiento no se guarda en la flash."));
     }
     else if (c == 'v') {
       if (estado == EST_CALIBRACION) cal_avisar_paso();
@@ -753,6 +804,7 @@ void loop() {
       else {
         if (c >= '1' && c <= '6') cfg_color = (uint8_t)(CMD_COL_PRIMERO + (c - '1'));
         else cfg_bif = (c == 'i') ? CMD_BIF_IZQUIERDA : (c == 'd') ? CMD_BIF_DERECHA : CMD_BIF_SENSADO;
+        cfg_guardar();
         c = 'p';
       }
     }
@@ -1139,10 +1191,17 @@ void ISR_Linea() {
 
 // Muestra qué acción tiene cada color y cómo se resuelve la bifurcación
 void imprimir_config() {
-  Consola.print(F("[CONFIG] R: ")); Consola.print(accion_nombre(color_accion(cfg_color, COLOR_ROJO)));
-  Consola.print(F(" | G: ")); Consola.print(accion_nombre(color_accion(cfg_color, COLOR_VERDE)));
-  Consola.print(F(" | B: ")); Consola.print(accion_nombre(color_accion(cfg_color, COLOR_AZUL)));
-  Consola.print(F(" | bifurcación: ")); Consola.println(bif_nombre(cfg_bif));
+  if (cfg_color) {
+    Consola.print(F("[CONFIG] R: ")); Consola.print(accion_nombre(color_accion(cfg_color, COLOR_ROJO)));
+    Consola.print(F(" | G: ")); Consola.print(accion_nombre(color_accion(cfg_color, COLOR_VERDE)));
+    Consola.print(F(" | B: ")); Consola.print(accion_nombre(color_accion(cfg_color, COLOR_AZUL)));
+  } else {
+    Consola.print(F("[CONFIG] colores: sin configurar"));
+  }
+  Consola.print(F(" | bifurcación: "));
+  if (cfg_bif) Consola.print(bif_nombre(cfg_bif)); else Consola.print(F("sin configurar"));
+  Consola.print(F(" | nivel vel: ")); Consola.print(vel_nivel);
+  Consola.print(F(" | PID: ")); Consola.println(pid_activo ? F("activo") : F("desactivado"));
 }
 
 // Lado de la bifurcación según cfg_bif. SENSADO: hacia el extremo que ya ve una rama al
@@ -1858,20 +1917,25 @@ void ejecutar_comando(uint8_t seq, uint8_t cmd) {
       arrancar();
     }
   }
-  else if (cmd_es_vel(cmd)) {                   // velocidad: en cualquier estado, ya
-    vel_nivel = vel_nivel_de_cmd(cmd);
-    aplicar_nivel_vel();
+  else if (cmd_es_vel(cmd)) {                   // velocidad: solo detenido; queda guardada
+    if (estado_en_movimiento(estado)) r = RES_ERR_ESTADO;
+    else {
+      vel_nivel = vel_nivel_de_cmd(cmd);
+      aplicar_nivel_vel();
+      cfg_guardar();
+    }
   }
-  else if (cmd_es_pid(cmd)) {                   // PID: en cualquier estado (guardar, detenido)
-    r = pid_comando(cmd);
+  else if (cmd_es_pid(cmd)) {                   // PID: solo detenido (activar/desactivar queda guardado)
+    if (estado_en_movimiento(estado)) r = RES_ERR_ESTADO;
+    else r = pid_comando(cmd);
   }
-  else if (cmd_es_color(cmd)) {                 // configurar solo detenido (o calibrando)
+  else if (cmd_es_color(cmd)) {                 // configurar solo detenido (o calibrando); queda guardada
     if (estado != EST_IDLE && estado != EST_CALIBRACION) r = RES_ERR_ESTADO;
-    else cfg_color = cmd;
+    else { cfg_color = cmd; cfg_guardar(); }
   }
   else if (cmd_es_bif(cmd)) {
     if (estado != EST_IDLE && estado != EST_CALIBRACION) r = RES_ERR_ESTADO;
-    else cfg_bif = cmd;
+    else { cfg_bif = cmd; cfg_guardar(); }
   }
   else if (cmd == CMD_CAL_MEDIR) {
     if (!cal_pedir_medicion()) r = RES_ERR_ESTADO;      // no calibrando, ya midiendo o sin sensor
@@ -2018,6 +2082,22 @@ void aplicar_nivel_vel() {
   Consola.print(F(" = ")); Consola.print(vel_nivel_pct(vel_nivel)); Consola.println(F(" %"));
 }
 
+// Sale del giro en el lugar y empieza a avanzar:
+//  - sin I vieja y SIN derivada vieja: el historial del giro (e de 1500-2500) haría que D
+//    empuje hacia afuera de la curva justo al salir
+//  - marca t_fin_curva para la salida lenta (PCT_SALIDA_CURVA)
+void pid_terminar_curva(int32_t e) {
+  pid_centrando = false;
+  pid_i  = 0;
+  pid_e  = e;
+  pid_ef = e;
+  for (uint8_t i = 0; i < N_DERIV; i++) pid_hist[i] = e;
+  pid_hi = 0;
+  pid_u  = (int32_t)pid_kp * e / (int32_t)PID_ESCALA_KP;
+  unsigned long a = millis();
+  t_fin_curva = a ? a : 1;
+}
+
 // Seguimiento con PID (lo llama ISR_Linea en RUN, fuera de bifurcación/tape/mancha).
 // Recalcula una vez por tick de 5 ms (pid_toca); entre ticks reaplica la última salida.
 // Si antes los motores los manejaba otra regla (arranque, tape, bifurcación...), empieza
@@ -2035,14 +2115,12 @@ void pid_seguir(uint8_t ir, uint8_t n) {
     int32_t suma = 0;
     for (uint8_t i = 0; i < 5; i++) if (ir & (1u << i)) suma += PESO[i];
     const int32_t e = suma / n;
-    if ((e < 0 ? -e : e) <= E_CENTRADO || (e > 0) != (pid_e > 0)) {
-      pid_centrando = false;
-      pid_i = 0;
-      pid_e = e;
-      pid_u = (int32_t)pid_kp * e / (int32_t)PID_ESCALA_KP;
-    }
+    if ((e < 0 ? -e : e) <= E_CENTRADO || (e > 0) != (pid_e > 0))
+      pid_terminar_curva(e);
   }
-  const int32_t v = vel_avance;
+  int32_t v = vel_avance;
+  if (t_fin_curva != 0 && millis() - t_fin_curva < T_SALIDA_CURVA_MS)
+    v = v * PCT_SALIDA_CURVA / 100;            // recién salió de una curva: más lento para enderezar
   const int32_t u = pid_u;
   if (pid_centrando) {
     // Curva: girar en el lugar hacia la línea hasta que quede centrada
@@ -2053,9 +2131,18 @@ void pid_seguir(uint8_t ir, uint8_t n) {
     else           { ultimo_lado = -1; set_motors(-m, m, ST_PID_C_IZQ); }
   } else {
     int32_t izq = v + u, der = v - u;
-    if (izq < 0) izq = 0;
+#if INVERTIR_RUEDA_INTERIOR
+    // Línea en S4/S5 (e > 0): girar a la derecha con la rueda derecha en reversa.
+    // Línea en S1/S2 (e < 0): girar a la izquierda con la rueda izquierda en reversa.
+    if      (pid_e >=  E_INVERTIR) der = -VEL_INV_CORR;
+    else if (pid_e <= -E_INVERTIR) izq = -VEL_INV_CORR;
+    const int32_t minimo = -VEL_INV_CORR;
+#else
+    const int32_t minimo = 0;                  // sin reversa: la rueda interior baja hasta 0
+#endif
+    if (izq < minimo) izq = minimo;
     if (izq > PWM_MAX) izq = PWM_MAX;
-    if (der < 0) der = 0;
+    if (der < minimo) der = minimo;
     if (der > PWM_MAX) der = PWM_MAX;
     set_motors(izq, der, ST_PID);
   }
@@ -2089,8 +2176,7 @@ void pid_calcular(uint8_t ir, uint8_t n, bool reiniciar) {
   if (!pid_centrando && ae >= E_CURVA) {
     pid_centrando = true;
   } else if (pid_centrando && (ae <= E_CENTRADO || (n > 0 && (e > 0) != (pid_e > 0)))) {
-    pid_centrando = false;                       // centrada (o ya pasó al otro lado)
-    pid_i = 0;                                   // centrado: empieza a avanzar sin I viejo
+    pid_terminar_curva(e);                       // centrada (o ya pasó al otro lado)
   }
 
   // D: e filtrado (paso bajo) y cambio en los últimos N_DERIV ticks
@@ -2127,9 +2213,9 @@ uint8_t pid_comando(uint8_t cmd) {
     case CMD_PID_FABRICA:  kp = PID_KP_FABRICA; ki = PID_KI_FABRICA; kd = PID_KD_FABRICA; break;
     case CMD_PID_ACTIVAR:    pid_activo = true;  break;
     case CMD_PID_DESACTIVAR: pid_activo = false; break;
-    case CMD_PID_GUARDAR:
+    case CMD_PID_GUARDAR:                       // ya se guarda solo; esto fuerza otra grabación
       if (estado_en_movimiento(estado)) return RES_ERR_ESTADO;   // grabar frena el programa
-      Consola.println(pid_guardar() ? F("[PID] Guardado en la flash.") : F("[PID] ERROR al guardar."));
+      cfg_guardar();
       return RES_OK;
     default: return RES_ERR_DESCONOCIDO;
   }
@@ -2144,20 +2230,14 @@ uint8_t pid_comando(uint8_t cmd) {
   if (cmd == CMD_PID_ACTIVAR || cmd == CMD_PID_DESACTIVAR) ISR_Linea();   // cambia ya
   interrupts();
   pid_imprimir();
+  cfg_guardar();                                 // Kp/Ki/Kd y PID activo quedan en la flash
   return RES_OK;
 }
 
-bool pid_guardar() {
-  if (!flash_ok) return false;
-  bool ok = flash_escribir(DIR_PID_MAGICO, 0);
-  ok = ok && flash_escribir(DIR_PID_MAGICO + 1, pid_kp);
-  ok = ok && flash_escribir(DIR_PID_MAGICO + 2, pid_ki);
-  ok = ok && flash_escribir(DIR_PID_MAGICO + 3, pid_kd);
-  ok = ok && flash_escribir(DIR_PID_MAGICO, PID_MAGICO);
-  return ok;
-}
-
 bool pid_cargar() {
+#if !GUARDAR_CONFIG_EN_STM32
+  return false;                                  // Kp/Ki/Kd los manda la Raspberry
+#endif
   if (!flash_ok) return false;
   uint16_t m, kp, ki, kd;
   if (EEPROM.read(DIR_PID_MAGICO, &m) != EEPROM_OK || m != PID_MAGICO) return false;
@@ -2166,6 +2246,48 @@ bool pid_cargar() {
   if (EEPROM.read(DIR_PID_MAGICO + 3, &kd) != EEPROM_OK) return false;
   if (kp > PID_MAX_KP || ki > PID_MAX_KI || kd > PID_MAX_KD) return false;
   pid_kp = kp; pid_ki = ki; pid_kd = kd;
+  return true;
+}
+
+// Graba TODA la configuración: colores, bifurcación, nivel de velocidad, PID activo y
+// Kp/Ki/Kd. flash_escribir solo graba lo que cambió, así que llamarla seguido no gasta
+// la flash. No graba con el carro en movimiento: si la flash tiene que borrar una
+// página, el programa se frena unas decenas de ms.
+bool cfg_guardar() {
+#if !GUARDAR_CONFIG_EN_STM32
+  return false;                                  // la guarda la Raspberry, no la flash
+#endif
+  if (!flash_ok || estado_en_movimiento(estado)) return false;
+  bool ok = flash_escribir(DIR_CFG_MAGICO + 1, cfg_color);
+  ok = ok && flash_escribir(DIR_CFG_MAGICO + 2, cfg_bif);
+  ok = ok && flash_escribir(DIR_CFG_MAGICO + 3, vel_nivel);
+  ok = ok && flash_escribir(DIR_CFG_MAGICO + 4, pid_activo ? 1 : 0);
+  ok = ok && flash_escribir(DIR_CFG_MAGICO, CFG_MAGICO);
+  ok = ok && flash_escribir(DIR_PID_MAGICO + 1, pid_kp);
+  ok = ok && flash_escribir(DIR_PID_MAGICO + 2, pid_ki);
+  ok = ok && flash_escribir(DIR_PID_MAGICO + 3, pid_kd);
+  ok = ok && flash_escribir(DIR_PID_MAGICO, PID_MAGICO);
+  Consola.println(ok ? F("[CONFIG] Guardada en la flash.") : F("[CONFIG] ERROR: no se pudo guardar en la flash."));
+  return ok;
+}
+
+// Carga la configuración guardada. Cada valor se revisa por separado: uno inválido se
+// deja como estaba (sin configurar o el de fábrica). false si no hay nada guardado.
+bool cfg_cargar() {
+#if !GUARDAR_CONFIG_EN_STM32
+  return false;                                  // la manda la Raspberry al conectarse
+#endif
+  if (!flash_ok) return false;
+  uint16_t m, v;
+  if (EEPROM.read(DIR_CFG_MAGICO, &m) != EEPROM_OK || m != CFG_MAGICO) return false;
+  if (EEPROM.read(DIR_CFG_MAGICO + 1, &v) == EEPROM_OK && v <= 0xFF && cmd_es_color((uint8_t)v))
+    cfg_color = (uint8_t)v;
+  if (EEPROM.read(DIR_CFG_MAGICO + 2, &v) == EEPROM_OK && v <= 0xFF && cmd_es_bif((uint8_t)v))
+    cfg_bif = (uint8_t)v;
+  if (EEPROM.read(DIR_CFG_MAGICO + 3, &v) == EEPROM_OK && v <= 0xFF && vel_nivel_valido((uint8_t)v))
+    vel_nivel = (uint8_t)v;
+  if (EEPROM.read(DIR_CFG_MAGICO + 4, &v) == EEPROM_OK && v <= 1)
+    pid_activo = (v != 0);
   return true;
 }
 
