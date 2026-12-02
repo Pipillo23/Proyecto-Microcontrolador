@@ -1,10 +1,13 @@
-/* ============================================================================
+* ============================================================================
  * protocolo.h  -  TABLA DE TRAMAS I2C   Raspberry Pi (maestro) <-> STM32 (esclavo)
  * ----------------------------------------------------------------------------
  * Este MISMO archivo se usa en la Raspberry Pi y en el STM32. Si cambias un
  * codigo aqui, copia el archivo a los dos proyectos.
  *
- * Protocolo v0x04: reduccion de SPEC-I2C-01 v1.3 a lo que pide "Diseno Interfaz".
+ * Protocolo v0x05: reduccion de SPEC-I2C-01 v1.3 a lo que pide "Diseno Interfaz".
+ *   v0x05 agrega el ajuste de velocidad: comandos CMD_VEL_1..CMD_VEL_9 (9 niveles,
+ *   en % de la velocidad base del STM32) y el nivel activo (ST_VEL) en la trama de
+ *   estado, que pasa de 18 a 19 bytes.
  *   v0x04 agrega la lectura de los 5 sensores infrarrojos (ST_IR) a la trama de
  *   estado, que pasa de 17 a 18 bytes.
  *   v0x03 agrega la calibracion del sensor de color: estado EST_CALIBRACION,
@@ -13,7 +16,7 @@
  *   (v0x03 tenia 4 bytes de comando y 17 de estado.)
  *   - Trama de COMANDO (Pi -> STM32): largo fijo de 4 bytes.
  *     Cada configuracion posible tiene su propio codigo, por eso no hay payload.
- *   - Trama de ESTADO (STM32 -> Pi): largo fijo de 18 bytes, la Pi la lee
+ *   - Trama de ESTADO (STM32 -> Pi): largo fijo de 19 bytes, la Pi la lee
  *     periodicamente (en I2C el esclavo no puede transmitir por iniciativa propia).
  *     Del sensor de color solo viajan el color detectado y los conteos R/G/B;
  *     la lectura cruda y su normalizacion se quedan en el STM32.
@@ -31,7 +34,7 @@
 /* --------------------------------------------------------------------------
  * Parametros generales
  * ------------------------------------------------------------------------*/
-#define PROTO_VERSION          0x04u   /* viaja en la trama de estado */
+#define PROTO_VERSION          0x05u   /* viaja en la trama de estado */
 #define I2C_DIR_STM32          0x42u   /* direccion de 7 bits del STM32 */
 
 #define T_HEARTBEAT_MS         100u    /* la Pi envia algo al menos cada 100 ms */
@@ -66,7 +69,7 @@
 #define CMD_COL_ULTIMO         CMD_COL_VEL_RET_FRE
 
 /* Configuracion de bifurcaciones                                          */
-#define CMD_BIF_SENSADO        0x40u   /* gira hacia el sensor que detecto: S0 izq, S4 der */
+#define CMD_BIF_SENSADO        0x40u   /* gira hacia el extremo que detecto: S1 izq, S5 der */
 #define CMD_BIF_IZQUIERDA      0x41u   /* siempre izquierda */
 #define CMD_BIF_DERECHA        0x42u   /* siempre derecha   */
 #define CMD_BIF_PRIMERO        CMD_BIF_SENSADO
@@ -76,10 +79,28 @@
 #define CMD_CAL_MEDIR          0x50u   /* tomar la medicion del paso actual de la calibracion */
 #define CMD_CAL_REINICIAR      0x51u   /* empezar la calibracion de nuevo desde NEGRO          */
 
+/* Velocidad (v0x05): 9 niveles. Cada nivel es un % de la velocidad base del STM32
+ * (VEL_BASE): nivel 1 = 60 % ... nivel 5 = 100 % ... nivel 9 = 140 %, de 10 en 10.
+ * A diferencia del resto de la configuracion, se acepta en CUALQUIER estado (tambien
+ * en movimiento) y se aplica de inmediato. Al encender, el STM32 usa VEL_NIVEL_DEFECTO. */
+#define CMD_VEL_1              0x61u   /*  60 % */
+#define CMD_VEL_2              0x62u   /*  70 % */
+#define CMD_VEL_3              0x63u   /*  80 % */
+#define CMD_VEL_4              0x64u   /*  90 % */
+#define CMD_VEL_5              0x65u   /* 100 % = VEL_BASE */
+#define CMD_VEL_6              0x66u   /* 110 % */
+#define CMD_VEL_7              0x67u   /* 120 % */
+#define CMD_VEL_8              0x68u   /* 130 % */
+#define CMD_VEL_9              0x69u   /* 140 % */
+#define CMD_VEL_PRIMERO        CMD_VEL_1
+#define CMD_VEL_ULTIMO         CMD_VEL_9
+#define VEL_NIVELES            9u
+#define VEL_NIVEL_DEFECTO      5u      /* 100 % */
+
 /* ==========================================================================
- * 2) TRAMA DE ESTADO  (STM32 -> Pi), siempre 18 bytes
+ * 2) TRAMA DE ESTADO  (STM32 -> Pi), siempre 19 bytes
  * ========================================================================*/
-#define ST_LEN                 18u
+#define ST_LEN                 19u
 #define ST_VERSION             0u   /* u8  = PROTO_VERSION                          */
 #define ST_PUB_CNT             1u   /* u8  +1 en cada publicacion (detecta STM32 congelado) */
 #define ST_ULT_SEQ             2u   /* u8  SEQ del ultimo comando ejecutado (0 = ninguno) */
@@ -94,7 +115,8 @@
 #define ST_CUENTA_B            13u  /* u16 segmentos azules                          */
 #define ST_IR                  15u  /* u8  sensores infrarrojos: bit0 = S1 (izq. extremo) ...
                                        bit4 = S5 (der. extremo); 1 = ese sensor ve la linea */
-#define ST_CRC                 16u  /* u16 CRC-16 de los bytes 0..15                 */
+#define ST_VEL                 16u  /* u8  nivel de velocidad activo, 1..VEL_NIVELES  */
+#define ST_CRC                 17u  /* u16 CRC-16 de los bytes 0..16                 */
 
 /* Estados del carro */
 #define EST_IDLE               0x00u  /* detenido; unico estado que acepta configuracion */
@@ -148,6 +170,7 @@ typedef struct {
     uint16_t cuenta_g;
     uint16_t cuenta_b;
     uint8_t  ir;        /* bit0 = S1 ... bit4 = S5; 1 = ve la linea */
+    uint8_t  vel_nivel; /* 1..VEL_NIVELES */
 } estado_t;
 
 /* Numero de sensores infrarrojos */
@@ -199,6 +222,16 @@ static inline uint8_t cal_color_paso(uint8_t paso)
 
 static inline int cmd_es_color(uint8_t c) { return c >= CMD_COL_PRIMERO && c <= CMD_COL_ULTIMO; }
 static inline int cmd_es_bif(uint8_t c)   { return c >= CMD_BIF_PRIMERO && c <= CMD_BIF_ULTIMO; }
+static inline int cmd_es_vel(uint8_t c)   { return c >= CMD_VEL_PRIMERO && c <= CMD_VEL_ULTIMO; }
+
+/* Velocidad: nivel (1..9) <-> codigo de comando, y % de la velocidad base de cada nivel */
+static inline uint8_t vel_cmd(uint8_t nivel)      { return (uint8_t)(CMD_VEL_PRIMERO + nivel - 1u); }
+static inline uint8_t vel_nivel_de_cmd(uint8_t c) { return (uint8_t)(c - CMD_VEL_PRIMERO + 1u); }
+static inline int vel_nivel_valido(uint8_t n)     { return n >= 1u && n <= VEL_NIVELES; }
+static inline uint16_t vel_nivel_pct(uint8_t nivel)
+{
+    return vel_nivel_valido(nivel) ? (uint16_t)(60u + 10u * (nivel - 1u)) : 0u;
+}
 
 static inline int estado_en_movimiento(uint8_t e)
 {
@@ -271,6 +304,7 @@ static inline void estado_codificar(const estado_t *e, uint8_t b[ST_LEN])
     b[ST_CUENTA_B]      = (uint8_t)(e->cuenta_b & 0xFFu);
     b[ST_CUENTA_B + 1]  = (uint8_t)(e->cuenta_b >> 8);
     b[ST_IR]            = (uint8_t)(e->ir & 0x1Fu);
+    b[ST_VEL]           = e->vel_nivel;
     uint16_t c = crc16(b, ST_CRC);
     b[ST_CRC]     = (uint8_t)(c & 0xFFu);
     b[ST_CRC + 1] = (uint8_t)(c >> 8);
@@ -297,6 +331,7 @@ static inline int estado_decodificar(const uint8_t b[ST_LEN], estado_t *e)
     e->cuenta_g      = (uint16_t)(b[ST_CUENTA_G] | (b[ST_CUENTA_G + 1] << 8));
     e->cuenta_b      = (uint16_t)(b[ST_CUENTA_B] | (b[ST_CUENTA_B + 1] << 8));
     e->ir            = (uint8_t)(b[ST_IR] & 0x1Fu);
+    e->vel_nivel     = b[ST_VEL];
     return DEC_OK;
 }
 
@@ -318,6 +353,15 @@ static inline const char *cmd_nombre(uint8_t c)
     case CMD_BIF_DERECHA:     return "BIF_DERECHA";
     case CMD_CAL_MEDIR:       return "CAL_MEDIR";
     case CMD_CAL_REINICIAR:   return "CAL_REINICIAR";
+    case CMD_VEL_1:           return "VEL_1";
+    case CMD_VEL_2:           return "VEL_2";
+    case CMD_VEL_3:           return "VEL_3";
+    case CMD_VEL_4:           return "VEL_4";
+    case CMD_VEL_5:           return "VEL_5";
+    case CMD_VEL_6:           return "VEL_6";
+    case CMD_VEL_7:           return "VEL_7";
+    case CMD_VEL_8:           return "VEL_8";
+    case CMD_VEL_9:           return "VEL_9";
     default:                  return "DESCONOCIDO";
     }
 }
@@ -390,7 +434,7 @@ static inline int ir_ve_linea(uint8_t ir, uint8_t n)
 static inline const char *bif_nombre(uint8_t c)
 {
     switch (c) {
-    case CMD_BIF_SENSADO:   return "Por sensado (S0 -> izquierda, S4 -> derecha)";
+    case CMD_BIF_SENSADO:   return "Por sensado (S1 -> izquierda, S5 -> derecha)";
     case CMD_BIF_IZQUIERDA: return "Solo izquierda";
     case CMD_BIF_DERECHA:   return "Solo derecha";
     default:                return "(sin configurar)";
