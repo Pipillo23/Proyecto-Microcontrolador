@@ -18,6 +18,7 @@
  *
  * Teclas: flechas = mover, Enter = elegir, Esc = volver, q = salir (envia STOP)
  *        m = tomar medicion (solo en la pantalla de calibracion)
+ *        + / - = subir / bajar un nivel de velocidad (en cualquier pantalla)
  *
  * Calibracion del sensor de color (SETTINGS > Calibrar sensor de color):
  *   La Pi solo guia al usuario y envia CMD_CAL_REINICIAR / CMD_CAL_MEDIR. La
@@ -30,6 +31,12 @@
  *   del seguidor (bit0 = S1 izquierda ... bit4 = S5 derecha). La pantalla los muestra
  *   en la linea "Sensores IR" ([#] verde = ve la linea). El STM32 tiene que tener
  *   el mismo protocolo.h (v0x04); si no, sale "VERSION INCOMPATIBLE".
+ *
+ * Velocidad (protocolo v0x05): SETTINGS > Ajustar velocidad, o las teclas + y -.
+ *   9 niveles (CMD_VEL_1..CMD_VEL_9), del 60 % al 140 % de la velocidad base del
+ *   STM32; el nivel 5 es el 100 %. Se puede cambiar tambien con el carro en marcha.
+ *   La trama de estado trae el nivel activo (ST_VEL). Si el STM32 se reinicia, la Pi
+ *   le vuelve a mandar el nivel elegido.
  *
  * Diseno: un solo hilo. Cada 20 ms se lee la trama de estado, se envian los
  * comandos pendientes y, si no se envio nada en 100 ms, un HEARTBEAT. Si la
@@ -264,6 +271,8 @@ public:
     void pedirStop();
     void pedirConfig(uint8_t cmd);
     void pedirCalibracion(uint8_t cmd);  /* CMD_CAL_REINICIAR o CMD_CAL_MEDIR */
+    void pedirVelocidad(uint8_t niv);    /* 1..VEL_NIVELES; tambien en movimiento */
+    void cambiarVelocidad(int delta);    /* +1 / -1 nivel (teclas + y -) */
     void enviarStopAlSalir();
 
     /* Consultas para la pantalla */
@@ -313,7 +322,9 @@ private:
 
     uint8_t  cfgColorDeseada_ = 0;      /* lo que eligio el usuario                    */
     uint8_t  cfgBifDeseada_ = 0;
+    uint8_t  velDeseada_ = 0;           /* nivel elegido por el usuario (0 = el del STM32) */
     bool     configReenviar_ = false;
+    bool     velReenviar_ = false;      /* mandar velDeseada_ (en cualquier estado)    */
     bool     startBloqueado_ = false;   /* START elegido: no se puede repetir hasta STOP */
     uint64_t tCalPaso_ = 0;             /* cuando cambio el paso de calibracion        */
 };
@@ -436,6 +447,15 @@ void Enlace::comandoConfirmado(uint8_t res)
         } else {
             msg_.poner(true, "ERROR: configuracion rechazada (%s).", resultado_nombre(res));
         }
+    } else if (cmd_es_vel(c)) {
+        const uint8_t n = vel_nivel_de_cmd(c);
+        if (res == RES_OK)
+            msg_.poner(false, "Velocidad aplicada: nivel %u/%u (%u %% de la base).",
+                       static_cast<unsigned>(n), static_cast<unsigned>(VEL_NIVELES),
+                       static_cast<unsigned>(vel_nivel_pct(n)));
+        else
+            msg_.poner(true, "ERROR: velocidad rechazada (%s). El firmware del STM32 debe ser v0x05.",
+                       resultado_nombre(res));
     } else if (c == CMD_CAL_REINICIAR) {
         if (res == RES_OK)
             avisarPasoCal("Calibracion iniciada desde NEGRO. ", st_.color);
@@ -469,6 +489,7 @@ void Enlace::procesarEstado(const estado_t& e, uint64_t now)
 
         /* Reinicio del STM32: pierde la config o LAST_SEQ vuelve a 0 */
         if ((st_.cfg_color && !e.cfg_color) || (st_.ult_seq && !e.ult_seq)) {
+            velReenviar_ = true;            /* al reiniciar vuelve a VEL_NIVEL_DEFECTO */
             msg_.poner(true, "AVISO: se detecto un reinicio del STM32; se reenvia la configuracion.");
             configReenviar_ = true;
             startBloqueado_ = false;
@@ -486,6 +507,7 @@ void Enlace::procesarEstado(const estado_t& e, uint64_t now)
         sigSeq_ = static_cast<uint8_t>(e.ult_seq >= 255u ? 1u : e.ult_seq + 1u);
         if (e.cfg_color) cfgColorDeseada_ = e.cfg_color;    /* adoptar la config vigente */
         if (e.cfg_bif)   cfgBifDeseada_ = e.cfg_bif;
+        if (!velDeseada_ && vel_nivel_valido(e.vel_nivel)) velDeseada_ = e.vel_nivel;
         configReenviar_ = true;
         if (estado_en_movimiento(e.estado)) {
             stopPedido_ = true;
@@ -505,6 +527,12 @@ void Enlace::procesarEstado(const estado_t& e, uint64_t now)
         if (e.cfg_color != cfgColorDeseada_) encolar(cfgColorDeseada_);
         if (e.cfg_bif != cfgBifDeseada_)     encolar(cfgBifDeseada_);
         configReenviar_ = false;
+    }
+
+    /* La velocidad se acepta en cualquier estado: se reenvia apenas haga falta */
+    if (velReenviar_ && !pendActivo_ && cola_.empty()) {
+        if (vel_nivel_valido(velDeseada_) && e.vel_nivel != velDeseada_) encolar(vel_cmd(velDeseada_));
+        velReenviar_ = false;
     }
 }
 
@@ -641,6 +669,41 @@ void Enlace::pedirCalibracion(uint8_t cmd)
     }
 }
 
+void Enlace::pedirVelocidad(uint8_t niv)
+{
+    const uint64_t now = reloj::ahoraMs();
+    if (!vel_nivel_valido(niv)) return;
+    if (nivel(now) == 0) {
+        msg_.poner(true, "ERROR: sin comunicacion con el STM32; no se cambio la velocidad.");
+        return;
+    }
+    /* Solo el ultimo nivel pedido importa: se descartan los que esperan en la cola */
+    for (uint8_t c = CMD_VEL_PRIMERO; c <= CMD_VEL_ULTIMO; c++) quitarDeCola(c);
+    velDeseada_ = niv;
+    if (st_.vel_nivel == niv && !(pendActivo_ && cmd_es_vel(pendCmd_))) {
+        msg_.poner(false, "La velocidad ya esta en el nivel %u (%u %%).",
+                   static_cast<unsigned>(niv), static_cast<unsigned>(vel_nivel_pct(niv)));
+        return;
+    }
+    encolar(vel_cmd(niv));
+    msg_.poner(false, "Enviando velocidad: nivel %u (%u %% de la base)...",
+               static_cast<unsigned>(niv), static_cast<unsigned>(vel_nivel_pct(niv)));
+}
+
+void Enlace::cambiarVelocidad(int delta)
+{
+    /* Se parte del ultimo nivel pedido, para que varias pulsaciones seguidas se sumen */
+    int n = vel_nivel_valido(velDeseada_) ? velDeseada_ : st_.vel_nivel;
+    if (!vel_nivel_valido(static_cast<uint8_t>(n))) n = VEL_NIVEL_DEFECTO;
+    n += delta;
+    if (n < 1 || n > static_cast<int>(VEL_NIVELES)) {
+        msg_.poner(false, "La velocidad ya esta en el nivel %s (%d).",
+                   delta > 0 ? "maximo" : "minimo", n - delta);
+        return;
+    }
+    pedirVelocidad(static_cast<uint8_t>(n));
+}
+
 void Enlace::enviarStopAlSalir()
 {
     for (int i = 0; i < 3; i++) {                /* STOP es idempotente: 3 envios */
@@ -691,7 +754,7 @@ private:
     bool    modificada_ = false;
 };
 
-enum class Tecla { Nada, Arriba, Abajo, Enter, Esc, Salir, Medir };
+enum class Tecla { Nada, Arriba, Abajo, Enter, Esc, Salir, Medir, Mas, Menos };
 
 class Teclado {
 public:
@@ -734,6 +797,8 @@ public:
         if (c == 'w' || c == 'W')   return Tecla::Arriba;     /* alternativa si la terminal falla */
         if (c == 's' || c == 'S')   return Tecla::Abajo;
         if (c == 'm' || c == 'M')   return Tecla::Medir;      /* atajo de "Tomar medicion" */
+        if (c == '+' || c == '=')   return Tecla::Mas;        /* '=' es la misma tecla sin Shift */
+        if (c == '-' || c == '_')   return Tecla::Menos;
         return Tecla::Nada;
     }
 
@@ -763,7 +828,7 @@ public:
 
 private:
     enum class Pantalla { Principal, Settings, Bifurcacion, ColRojo, ColVerde, ColConfirmar,
-                          Calibracion };
+                          Calibracion, Velocidad };
 
     void dibujarCalibracion(const estado_t& e, const char* avisoCfg);
     void dibujarIR(uint8_t ir);
@@ -808,12 +873,13 @@ int Interfaz::nOpciones() const
 {
     switch (pantalla_) {
     case Pantalla::Principal:    return 3;
-    case Pantalla::Settings:     return 3;
+    case Pantalla::Settings:     return 4;
     case Pantalla::Bifurcacion:  return 3;
     case Pantalla::ColRojo:      return 3;
     case Pantalla::ColVerde:     return 2;
     case Pantalla::ColConfirmar: return 2;
     case Pantalla::Calibracion:  return 2;   /* calibrando: Medir/Reiniciar; si no: Iniciar/Volver */
+    case Pantalla::Velocidad:    return static_cast<int>(VEL_NIVELES);
     }
     return 1;
 }
@@ -854,10 +920,14 @@ void Interfaz::manejarTecla(Tecla k)
         if (pantalla_ == Pantalla::Calibracion) enlace_.pedirCalibracion(CMD_CAL_MEDIR);
         return;
 
+    case Tecla::Mas:   enlace_.cambiarVelocidad(+1); return;
+    case Tecla::Menos: enlace_.cambiarVelocidad(-1); return;
+
     case Tecla::Esc:
         switch (pantalla_) {
         case Pantalla::Settings:     irA(Pantalla::Principal, 1); break;
         case Pantalla::Calibracion:  irA(Pantalla::Settings, 2); break;
+        case Pantalla::Velocidad:    irA(Pantalla::Settings, 3); break;
         case Pantalla::Bifurcacion:  irA(Pantalla::Settings, 0); break;
         case Pantalla::ColRojo:      irA(Pantalla::Settings, 1); break;
         case Pantalla::ColVerde:     irA(Pantalla::ColRojo, accRojo_ - 1); break;
@@ -876,7 +946,14 @@ void Interfaz::manejarTecla(Tecla k)
         case Pantalla::Settings:
             if (sel_ == 0)      irA(Pantalla::Bifurcacion, 0);
             else if (sel_ == 1) irA(Pantalla::ColRojo, 0);
-            else                irA(Pantalla::Calibracion, 0);
+            else if (sel_ == 2) irA(Pantalla::Calibracion, 0);
+            else {
+                const uint8_t n = enlace_.estado().vel_nivel;
+                irA(Pantalla::Velocidad, vel_nivel_valido(n) ? n - 1 : VEL_NIVEL_DEFECTO - 1);
+            }
+            break;
+        case Pantalla::Velocidad:
+            enlace_.pedirVelocidad(static_cast<uint8_t>(sel_ + 1));
             break;
         case Pantalla::Calibracion:
             if (enlace_.estado().estado == EST_CALIBRACION) {
@@ -968,6 +1045,12 @@ void Interfaz::dibujar(uint64_t now)
           static_cast<unsigned>(e.cuenta_r), static_cast<unsigned>(e.cuenta_g),
           static_cast<unsigned>(e.cuenta_b));
         dibujarIR(e.ir);
+        if (vel_nivel_valido(e.vel_nivel))
+            p("Velocidad    : nivel %u/%u (%u %% de la base)   [+/-: cambiar]" FIN,
+              static_cast<unsigned>(e.vel_nivel), static_cast<unsigned>(VEL_NIVELES),
+              static_cast<unsigned>(vel_nivel_pct(e.vel_nivel)));
+        else
+            p("Velocidad    : " AMAR_T "? (nivel %u invalido)" NORM_T FIN, static_cast<unsigned>(e.vel_nivel));
         if (e.cfg_color)
             p("Colores      : [0x%02X] Rojo=%s, Verde=%s, Azul=%s" FIN, e.cfg_color,
               accion_nombre(color_accion(e.cfg_color, COLOR_ROJO)),
@@ -996,6 +1079,19 @@ void Interfaz::dibujar(uint64_t now)
         opcion(1, "Configurar colores");
         opcion(2, "Calibrar sensor de color",
                e.estado == EST_CALIBRACION ? AMAR_T "   (en curso)" NORM_T : nullptr);
+        opcion(3, "Ajustar velocidad");
+        break;
+    case Pantalla::Velocidad:
+        p(NEGR_T "SETTINGS > Ajustar velocidad" NORM_T "   (se puede cambiar en marcha)" FIN);
+        for (int i = 0; i < static_cast<int>(VEL_NIVELES); i++) {
+            const uint8_t n = static_cast<uint8_t>(i + 1);
+            char t[64];
+            std::snprintf(t, sizeof t, "Nivel %u  %3u %% de la base%s   [0x%02X]",
+                          static_cast<unsigned>(n), static_cast<unsigned>(vel_nivel_pct(n)),
+                          n == VEL_NIVEL_DEFECTO ? " (normal)" : "         ",
+                          static_cast<unsigned>(vel_cmd(n)));
+            opcion(i, t, e.vel_nivel == n ? VERDE_T "  <- activa" NORM_T : nullptr);
+        }
         break;
     case Pantalla::Calibracion:
         dibujarCalibracion(e, avisoCfg);
@@ -1032,7 +1128,7 @@ void Interfaz::dibujar(uint64_t now)
 
     p("----------------------------------------------------------------------" FIN);
     p("%s%s" NORM_T FIN, msg_.esError() ? ROJO_T : VERDE_T, msg_.texto().c_str());
-    p("Flechas: mover   Enter: elegir   Esc: volver   q: salir (envia STOP)%s" FIN,
+    p("Flechas: mover   Enter: elegir   Esc: volver   +/-: velocidad   q: salir (envia STOP)%s" FIN,
       pantalla_ == Pantalla::Calibracion ? "   m: medir" : "");
     p("\033[J");
     escribirStdout(buf_);
