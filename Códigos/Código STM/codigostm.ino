@@ -111,7 +111,7 @@ const int32_t  VEL_GIRO_MAX = 22000;  // antes 22000
 //   INVERTIR_RUEDA_INTERIOR 0 = como antes (la rueda interior baja hasta 0, sin reversa).
 #define INVERTIR_RUEDA_INTERIOR 1
 const int32_t  E_INVERTIR   = 1000;            // S2 o S4 solos (S2+S3 o S3+S4 = 500: no invierte)
-const int32_t  VEL_INV_CORR = 14000;           // reversa de la rueda interior (vence la zona muerta)
+const int32_t  VEL_INV_CORR = VEL_BASE;           // reversa de la rueda interior (vence la zona muerta)
 // SALIDA DE CURVA MÁS LENTA
 //   Al terminar de girar en el lugar (PID_CENTRA_IZQ/DER), avanza a PCT_SALIDA_CURVA % de la
 //   velocidad durante T_SALIDA_CURVA_MS: endereza en menos distancia y el sensor de color
@@ -270,9 +270,17 @@ const uint32_t TEMP_TICKS_MS  = 2;
 const int SCL_RASP = PB6;
 const int SDA_RASP = PB7;
 
-// I2C2 por hardware, MAESTRO hacia el TCS34725
+// I2C POR SOFTWARE hacia el TCS34725 (los mismos pines PB10/PB11 que usaba el I2C2).
+// No se usa el periférico I2C2 ni Wire1: su driver se quedaba esperando para siempre si el
+// sensor se desconectaba a mitad de una lectura, y se trababa todo el programa (también la
+// comunicación con la Pi). Acá cada espera tiene tiempo límite: si el sensor no responde o
+// deja una línea en bajo, la función devuelve error y el programa sigue.
+// Los pines funcionan como open-drain: HIGH = soltar la línea (la suben las pull-ups del
+// módulo del sensor), LOW = llevarla a 0.
 const int SCL_COLOR = PB10;
 const int SDA_COLOR = PB11;
+const unsigned int  I2C_SW_MEDIO_US   = 4;      // medio período de SCL (~80-100 kHz)
+const unsigned long I2C_SW_TIMEOUT_US = 1000;   // espera máxima a que SCL suba
 
 // USB: si al encender no hay una compu (powerbank o cargador de pared), se apaga el USB.
 // Esos cargadores suelen unir D+ y D-, y el USB del STM32 queda generando interrupciones
@@ -320,9 +328,9 @@ const int LED_PLACA = PC13;
 // sensor en 100 ms: caben ~4 mediciones y el color se confirma con 2 seguidas.
 // Máximo de cuenta con 24 ms: (256 - 0xF6) * 1024 = 10240.
 //
-// El sensor se maneja con escrituras/lecturas I2C directas, SIN la librería de Adafruit:
-// su begin() (con Adafruit_BusIO) se quedaba trabado con la Wire del núcleo Maple, que
-// no tiene tiempo límite. Las mismas transferencias hechas a mano sí funcionan.
+// El sensor se maneja con escrituras/lecturas I2C directas, SIN la librería de Adafruit
+// y SIN la Wire del núcleo Maple: las transferencias las hace el I2C por software de abajo
+// (i2c_sw_*), que tiene tiempo límite en todas sus esperas.
 #define TCS34725_ADDRESS               0x29
 #define TCS34725_COMMAND_BIT           0x80
 #define TCS34725_AUTOINCREMENTO        0x20
@@ -343,12 +351,6 @@ const int LED_PLACA = PC13;
 #define TCS34725_INTEGRATIONTIME_24MS  0xF6
 #define COLOR_T_INTEGRACION TCS34725_INTEGRATIONTIME_24MS
 const uint32_t CUENTA_MAX_COLOR = (256u - (uint8_t)COLOR_T_INTEGRACION) * 1024u;
-#if MODO_SIN_PI
-TwoWire WireColor(2);            // I2C2 por hardware con la librería Wire (como el código original)
-#define BUS_COLOR WireColor
-#else
-#define BUS_COLOR Wire1          // I2C2 de la librería Wire_slave
-#endif
 
 // Cómo se entera el STM32 de que hay una medición nueva:
 //   1 = POR INTERRUPCIÓN: el pin INT del TCS34725 baja al terminar cada medición
@@ -516,6 +518,9 @@ bool tcs_conectar();
 bool color_sin_datos();
 const __FlashStringHelper* causa_nombre(uint8_t c);
 void actualizar_led();
+void i2c_sw_iniciar();
+bool i2c_sw_escribir(uint8_t dir, const uint8_t *datos, uint8_t n);
+bool i2c_sw_leer(uint8_t dir, uint8_t cmd, uint8_t *buf, uint8_t n);
 bool tcs_leer(uint8_t reg, uint8_t *buf, uint8_t n);
 bool tcs_escribir(uint8_t reg, uint8_t valor);
 bool tcs_limpiar_interrupcion();
@@ -625,9 +630,7 @@ void setup() {
     nvic_irq_disable(NVIC_USB_HP_CAN_TX);
   }
 
-  // Sensor de color TCS34725 en I2C2 (PB10/PB11), como maestro
-  // Sin pull-ups en el bus, el primer begin() del I2C se queda trabado en el reset del
-  // bus del núcleo Maple (i2c_bus_reset). Por eso se revisan las líneas antes.
+  // Sensor de color TCS34725 por I2C por software (PB10 = SCL, PB11 = SDA)
   // Si no responde al encender (por ejemplo, la powerbank tarda en dar tensión estable),
   // loop lo vuelve a intentar cada T_REINTENTO_COLOR_MS (ver atender_sensor_color).
   tcs_ok = tcs_conectar();         // ID, 24 ms, ganancia 4x, INT en cada medición
@@ -990,8 +993,8 @@ void loop() {
 // Interrupción externa por cambio en cualquiera de los 5 sensores de línea
 // Disposición: S1 (izq. extremo) - S2 - S3 (centro) - S4 - S5 (der. extremo)
 // Motor A = izquierdo (IN1/IN2), Motor B = derecho (IN3/IN4)
-// Seguimiento: solo S2, S3 y S4. Los extremos S1 y S5 solo detectan intersecciones.
-// Correcciones (S2/S4): bajan la velocidad de un lado
+// Seguimiento con PID: los 5 sensores (error de -2000 a +2000). Sin PID: S3 recto, S2/S4
+// corrigen y S1/S5 corrigen más fuerte. S1 y S5 también deciden la rama en las bifurcaciones.
 // También la llaman (con interrupciones apagadas) arrancar, reanudar e iniciar_accion,
 // y las ISR de los temporizadores, para recalcular la salida sin esperar un cambio de pin.
 void ISR_Linea() {
@@ -1369,12 +1372,127 @@ void temporizador_parar(timer_dev *t) {
 }
 
 // ============================================================================
-// SENSOR DE COLOR TCS34725 (I2C2, el STM32 es MAESTRO de este bus)
+// I2C POR SOFTWARE (PB10 = SCL, PB11 = SDA) PARA EL SENSOR DE COLOR
+// ============================================================================
+// Solo se usa desde loop (nunca desde una interrupción). Si una interrupción corta a mitad
+// de un bit, el reloj solo se alarga: el I2C lo tolera. Ninguna espera es infinita.
+
+static inline void sw_scl(bool alto) { digitalWrite(SCL_COLOR, alto ? HIGH : LOW); }
+static inline void sw_sda(bool alto) { digitalWrite(SDA_COLOR, alto ? HIGH : LOW); }
+static inline bool sw_sda_alto()     { return digitalRead(SDA_COLOR) == HIGH; }
+static inline void sw_espera()       { delayMicroseconds(I2C_SW_MEDIO_US); }
+
+// Suelta SCL y espera a que suba. false si sigue en bajo (sensor sin alimentación,
+// cable suelto o una línea retenida): ahí se abandona la transferencia.
+static bool sw_scl_sube() {
+  sw_scl(true);
+  const unsigned long t = micros();
+  while (digitalRead(SCL_COLOR) != HIGH)
+    if (micros() - t > I2C_SW_TIMEOUT_US) return false;
+  return true;
+}
+
+// Deja PB10/PB11 como open-drain con las dos líneas sueltas
+void i2c_sw_iniciar() {
+  digitalWrite(SCL_COLOR, HIGH);
+  digitalWrite(SDA_COLOR, HIGH);
+  pinMode(SCL_COLOR, OUTPUT_OPEN_DRAIN);
+  pinMode(SDA_COLOR, OUTPUT_OPEN_DRAIN);
+  digitalWrite(SCL_COLOR, HIGH);
+  digitalWrite(SDA_COLOR, HIGH);
+}
+
+// Si el sensor quedó con SDA en bajo (se cortó a mitad de un byte), hasta 9 pulsos de reloj
+// para que termine de soltarla
+static bool sw_liberar_bus() {
+  for (uint8_t i = 0; i < 9 && !sw_sda_alto(); i++) {
+    sw_scl(false); sw_espera();
+    if (!sw_scl_sube()) return false;
+    sw_espera();
+  }
+  return sw_sda_alto();
+}
+
+// START (o START repetido): SDA baja con SCL en alto
+static bool sw_start() {
+  sw_sda(true);
+  if (!sw_scl_sube()) return false;
+  sw_espera();
+  if (!sw_sda_alto() && !sw_liberar_bus()) return false;
+  sw_sda(false); sw_espera();
+  sw_scl(false); sw_espera();
+  return true;
+}
+
+// STOP: SDA sube con SCL en alto. Se llama siempre al final, aunque la transferencia falle.
+static bool sw_stop() {
+  sw_sda(false); sw_espera();
+  bool ok = sw_scl_sube();
+  sw_espera();
+  sw_sda(true); sw_espera();
+  return ok && sw_sda_alto();
+}
+
+// Envía un byte. true si el sensor respondió ACK.
+static bool sw_escribir_byte(uint8_t b) {
+  for (uint8_t i = 0; i < 8; i++) {
+    sw_sda((b & 0x80) != 0); b <<= 1;
+    sw_espera();
+    if (!sw_scl_sube()) return false;
+    sw_espera();
+    sw_scl(false);
+  }
+  sw_sda(true); sw_espera();                    // el sensor maneja SDA para el ACK
+  if (!sw_scl_sube()) return false;
+  const bool ack = !sw_sda_alto();
+  sw_espera();
+  sw_scl(false);
+  return ack;
+}
+
+// Recibe un byte. ack = true para pedir otro byte después, false en el último.
+static bool sw_leer_byte(uint8_t *b, bool ack) {
+  uint8_t v = 0;
+  sw_sda(true);
+  for (uint8_t i = 0; i < 8; i++) {
+    sw_espera();
+    if (!sw_scl_sube()) return false;
+    v = (uint8_t)((v << 1) | (sw_sda_alto() ? 1 : 0));
+    sw_espera();
+    sw_scl(false);
+  }
+  sw_sda(!ack); sw_espera();
+  if (!sw_scl_sube()) return false;
+  sw_espera();
+  sw_scl(false);
+  sw_sda(true);
+  *b = v;
+  return true;
+}
+
+// Escribe n bytes en el dispositivo dir (7 bits)
+bool i2c_sw_escribir(uint8_t dir, const uint8_t *datos, uint8_t n) {
+  bool ok = sw_start() && sw_escribir_byte((uint8_t)(dir << 1));
+  for (uint8_t i = 0; ok && i < n; i++) ok = sw_escribir_byte(datos[i]);
+  const bool fin = sw_stop();
+  return ok && fin;
+}
+
+// Escribe el byte de comando y lee n bytes con START repetido (una sola transacción)
+bool i2c_sw_leer(uint8_t dir, uint8_t cmd, uint8_t *buf, uint8_t n) {
+  bool ok = sw_start() && sw_escribir_byte((uint8_t)(dir << 1)) && sw_escribir_byte(cmd) &&
+            sw_start() && sw_escribir_byte((uint8_t)((dir << 1) | 1));
+  for (uint8_t i = 0; ok && i < n; i++) ok = sw_leer_byte(&buf[i], i + 1 < n);
+  const bool fin = sw_stop();
+  return ok && fin;
+}
+
+// ============================================================================
+// SENSOR DE COLOR TCS34725 (I2C por software, el STM32 es el maestro)
 // ============================================================================
 
-// ISR del pin INT del TCS34725: terminó una medición. No se hace I2C aquí: la
-// transferencia maestra de I2C2 usa sus propias interrupciones y espera, y no debe
-// bloquear al esclavo I2C1 de la Pi. Solo se avisa a loop.
+// ISR del pin INT del TCS34725: terminó una medición. No se hace I2C aquí (el I2C por
+// software corre solo en loop). Solo se avisa a loop.
 void ISR_Color() {
   color_listo = true;
 }
@@ -1417,27 +1535,20 @@ void ISR_Tick() {
 // Lee n registros seguidos del TCS34725 en UNA transacción (auto-incremento).
 // Leer los 8 bytes juntos asegura que C, R, G y B son de la misma medición.
 bool tcs_leer(uint8_t reg, uint8_t *buf, uint8_t n) {
-  BUS_COLOR.beginTransmission(TCS34725_ADDRESS);
-  BUS_COLOR.write((uint8_t)(TCS34725_COMMAND_BIT | TCS34725_AUTOINCREMENTO | reg));
-  if (BUS_COLOR.endTransmission() != 0) return false;
-  if (BUS_COLOR.requestFrom(TCS34725_ADDRESS, (int)n) != n) return false;
-  for (uint8_t i = 0; i < n; i++) buf[i] = (uint8_t)BUS_COLOR.read();
-  return true;
+  return i2c_sw_leer(TCS34725_ADDRESS,
+                     (uint8_t)(TCS34725_COMMAND_BIT | TCS34725_AUTOINCREMENTO | reg), buf, n);
 }
 
 // Escribe un registro del TCS34725
 bool tcs_escribir(uint8_t reg, uint8_t valor) {
-  BUS_COLOR.beginTransmission(TCS34725_ADDRESS);
-  BUS_COLOR.write((uint8_t)(TCS34725_COMMAND_BIT | reg));
-  BUS_COLOR.write(valor);
-  return BUS_COLOR.endTransmission() == 0;
+  const uint8_t d[2] = { (uint8_t)(TCS34725_COMMAND_BIT | reg), valor };
+  return i2c_sw_escribir(TCS34725_ADDRESS, d, 2);
 }
 
 // Borra la interrupción del sensor (AINT) y suelta el pin INT
 bool tcs_limpiar_interrupcion() {
-  BUS_COLOR.beginTransmission(TCS34725_ADDRESS);
-  BUS_COLOR.write((uint8_t)TCS34725_LIMPIAR_INT);
-  return BUS_COLOR.endTransmission() == 0;
+  const uint8_t d[1] = { (uint8_t)TCS34725_LIMPIAR_INT };
+  return i2c_sw_escribir(TCS34725_ADDRESS, d, 1);
 }
 
 // Revisa el ID y deja el sensor midiendo, con interrupción en cada fin de medición.
@@ -1468,11 +1579,12 @@ void registrar_falla_color() {
   }
 }
 
-// Conecta el sensor: revisa los pull-ups, inicia el I2C2 y configura el TCS34725.
-// Sin pull-ups no se llama a begin(): se quedaría trabado en el reset del bus (núcleo Maple).
+// Conecta el sensor: revisa los pull-ups, prepara el I2C por software y configura el
+// TCS34725. Sin pull-ups (módulo sin 3.3 V o cable suelto) no se intenta nada.
 bool tcs_conectar() {
-  if (!bus_con_pullups(SCL_COLOR, SDA_COLOR)) { causa_color = CAUSA_SIN_PULLUPS; return false; }
-  BUS_COLOR.begin();
+  const bool pullups = bus_con_pullups(SCL_COLOR, SDA_COLOR);
+  i2c_sw_iniciar();                  // PB10/PB11 vuelven a open-drain, con las líneas sueltas
+  if (!pullups) { causa_color = CAUSA_SIN_PULLUPS; return false; }
   if (!tcs_iniciar()) { causa_color = CAUSA_NO_RESPONDE; return false; }
   return true;                       // causa_color se borra al leer la primera medición
 }
@@ -2083,10 +2195,6 @@ void pid_terminar_curva(int32_t e) {
   t_fin_curva = a ? a : 1;
 }
 
-// Seguimiento con PID (lo llama ISR_Linea en RUN, fuera de bifurcación/tape/mancha).
-// Recalcula una vez por tick de 5 ms (pid_toca); entre ticks reaplica la última salida.
-// Si antes los motores los manejaba otra regla (arranque, tape, bifurcación...), empieza
-// de cero: sin I acumulado ni derivada vieja.
 // Retroceso siguiendo la línea (lo llama ISR_Linea en EST_ACT_REVERSA). Lógica invertida
 // respecto de avanzar: la rueda del lado de la línea va más rápido hacia atrás.
 void reversa_seguir() {
@@ -2107,6 +2215,10 @@ void reversa_seguir() {
   set_motors(-izq, -der, e == 0 ? ST_REV_RECTO : e > 0 ? ST_REV_DER : ST_REV_IZQ);
 }
 
+// Seguimiento con PID (lo llama ISR_Linea en RUN, fuera de bifurcación/tape/mancha).
+// Recalcula una vez por tick de 5 ms (pid_toca); entre ticks reaplica la última salida.
+// Si antes los motores los manejaba otra regla (arranque, tape, bifurcación...), empieza
+// de cero: sin I acumulado ni derivada vieja.
 void pid_seguir(uint8_t ir, uint8_t n) {
   const char* st = (const char*)motor_state;
   bool venia = (st == ST_PID || st == ST_PID_C_IZQ || st == ST_PID_C_DER);
