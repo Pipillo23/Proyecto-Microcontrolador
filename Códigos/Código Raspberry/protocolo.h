@@ -4,14 +4,16 @@
  * Este MISMO archivo se usa en la Raspberry Pi y en el STM32. Si cambias un
  * codigo aqui, copia el archivo a los dos proyectos.
  *
- * Protocolo v0x03: reduccion de SPEC-I2C-01 v1.3 a lo que pide "Diseno Interfaz".
+ * Protocolo v0x04: reduccion de SPEC-I2C-01 v1.3 a lo que pide "Diseno Interfaz".
+ *   v0x04 agrega la lectura de los 5 sensores infrarrojos (ST_IR) a la trama de
+ *   estado, que pasa de 17 a 18 bytes.
  *   v0x03 agrega la calibracion del sensor de color: estado EST_CALIBRACION,
  *   comandos CMD_CAL_MEDIR / CMD_CAL_REINICIAR, bandera BAN_CAL_MIDIENDO,
  *   colores COLOR_NEGRO / COLOR_BLANCO y el orden de los pasos (cal_color_paso).
- *   La trama sigue teniendo 4 bytes (comando) y 17 bytes (estado).
+ *   (v0x03 tenia 4 bytes de comando y 17 de estado.)
  *   - Trama de COMANDO (Pi -> STM32): largo fijo de 4 bytes.
  *     Cada configuracion posible tiene su propio codigo, por eso no hay payload.
- *   - Trama de ESTADO (STM32 -> Pi): largo fijo de 17 bytes, la Pi la lee
+ *   - Trama de ESTADO (STM32 -> Pi): largo fijo de 18 bytes, la Pi la lee
  *     periodicamente (en I2C el esclavo no puede transmitir por iniciativa propia).
  *     Del sensor de color solo viajan el color detectado y los conteos R/G/B;
  *     la lectura cruda y su normalizacion se quedan en el STM32.
@@ -29,7 +31,7 @@
 /* --------------------------------------------------------------------------
  * Parametros generales
  * ------------------------------------------------------------------------*/
-#define PROTO_VERSION          0x03u   /* viaja en la trama de estado */
+#define PROTO_VERSION          0x04u   /* viaja en la trama de estado */
 #define I2C_DIR_STM32          0x42u   /* direccion de 7 bits del STM32 */
 
 #define T_HEARTBEAT_MS         100u    /* la Pi envia algo al menos cada 100 ms */
@@ -75,9 +77,9 @@
 #define CMD_CAL_REINICIAR      0x51u   /* empezar la calibracion de nuevo desde NEGRO          */
 
 /* ==========================================================================
- * 2) TRAMA DE ESTADO  (STM32 -> Pi), siempre 17 bytes
+ * 2) TRAMA DE ESTADO  (STM32 -> Pi), siempre 18 bytes
  * ========================================================================*/
-#define ST_LEN                 17u
+#define ST_LEN                 18u
 #define ST_VERSION             0u   /* u8  = PROTO_VERSION                          */
 #define ST_PUB_CNT             1u   /* u8  +1 en cada publicacion (detecta STM32 congelado) */
 #define ST_ULT_SEQ             2u   /* u8  SEQ del ultimo comando ejecutado (0 = ninguno) */
@@ -90,7 +92,9 @@
 #define ST_CUENTA_R            9u   /* u16 segmentos rojos                           */
 #define ST_CUENTA_G            11u  /* u16 segmentos verdes                          */
 #define ST_CUENTA_B            13u  /* u16 segmentos azules                          */
-#define ST_CRC                 15u  /* u16 CRC-16 de los bytes 0..14                 */
+#define ST_IR                  15u  /* u8  sensores infrarrojos: bit0 = S1 (izq. extremo) ...
+                                       bit4 = S5 (der. extremo); 1 = ese sensor ve la linea */
+#define ST_CRC                 16u  /* u16 CRC-16 de los bytes 0..15                 */
 
 /* Estados del carro */
 #define EST_IDLE               0x00u  /* detenido; unico estado que acepta configuracion */
@@ -143,7 +147,11 @@ typedef struct {
     uint16_t cuenta_r;
     uint16_t cuenta_g;
     uint16_t cuenta_b;
+    uint8_t  ir;        /* bit0 = S1 ... bit4 = S5; 1 = ve la linea */
 } estado_t;
+
+/* Numero de sensores infrarrojos */
+#define IR_N                   5u
 
 /* Escala de la normalizacion del sensor de color (la usa solo el STM32):
  * 1000 = el canal vale lo mismo que el canal clear */
@@ -262,6 +270,7 @@ static inline void estado_codificar(const estado_t *e, uint8_t b[ST_LEN])
     b[ST_CUENTA_G + 1]  = (uint8_t)(e->cuenta_g >> 8);
     b[ST_CUENTA_B]      = (uint8_t)(e->cuenta_b & 0xFFu);
     b[ST_CUENTA_B + 1]  = (uint8_t)(e->cuenta_b >> 8);
+    b[ST_IR]            = (uint8_t)(e->ir & 0x1Fu);
     uint16_t c = crc16(b, ST_CRC);
     b[ST_CRC]     = (uint8_t)(c & 0xFFu);
     b[ST_CRC + 1] = (uint8_t)(c >> 8);
@@ -287,6 +296,7 @@ static inline int estado_decodificar(const uint8_t b[ST_LEN], estado_t *e)
     e->cuenta_r      = (uint16_t)(b[ST_CUENTA_R] | (b[ST_CUENTA_R + 1] << 8));
     e->cuenta_g      = (uint16_t)(b[ST_CUENTA_G] | (b[ST_CUENTA_G + 1] << 8));
     e->cuenta_b      = (uint16_t)(b[ST_CUENTA_B] | (b[ST_CUENTA_B + 1] << 8));
+    e->ir            = (uint8_t)(b[ST_IR] & 0x1Fu);
     return DEC_OK;
 }
 
@@ -359,6 +369,22 @@ static inline const char *color_nombre(uint8_t c)
     case COLOR_INDETERMINADO: return "indeterminado";
     default:                  return "?";
     }
+}
+
+/* Lectura de los infrarrojos como texto de 5 caracteres, de S1 (izquierda) a S5 (derecha):
+ * '1' = ese sensor ve la linea, '0' = no. Ej.: "00100" = centrado.
+ * buf tiene que tener lugar para 6 caracteres (5 + el 0 final). Devuelve buf.          */
+static inline char *ir_texto(uint8_t ir, char buf[6])
+{
+    for (uint8_t i = 0; i < IR_N; i++) buf[i] = (ir & (1u << i)) ? '1' : '0';
+    buf[IR_N] = '\0';
+    return buf;
+}
+
+/* 1 si el sensor S1..S5 (n = 1..5) ve la linea */
+static inline int ir_ve_linea(uint8_t ir, uint8_t n)
+{
+    return (n >= 1u && n <= IR_N) ? ((ir >> (n - 1u)) & 1u) : 0;
 }
 
 static inline const char *bif_nombre(uint8_t c)
