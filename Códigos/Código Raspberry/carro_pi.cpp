@@ -17,6 +17,7 @@
  *   ./carro_pi --bus /dev/i2c-N   usar otro bus I2C
  *
  * Teclas: flechas = mover, Enter = elegir, Esc = volver, q = salir (envia STOP)
+ *        (en la pantalla del PID, Enter se puede mantener/repetir para varios pasos)
  *        m = tomar medicion (solo en la pantalla de calibracion)
  *        + / - = subir / bajar un nivel de velocidad (en cualquier pantalla)
  *
@@ -37,6 +38,14 @@
  *   STM32; el nivel 5 es el 100 %. Se puede cambiar tambien con el carro en marcha.
  *   La trama de estado trae el nivel activo (ST_VEL). Si el STM32 se reinicia, la Pi
  *   le vuelve a mandar el nivel elegido.
+ *
+ * PID (protocolo v0x06): SETTINGS > Ajustar PID. Sube/baja Kp, Ki y Kd de a un paso
+ *   (PID_PASO_KP/KI/KD), vuelve a los valores de fabrica, los guarda en la flash del
+ *   STM32 (solo con el carro detenido) y activa/desactiva el PID. Todo menos "Guardar"
+ *   se puede hacer con el carro en marcha. Los valores viven en el STM32: la trama de
+ *   estado trae Kp, Ki, Kd (ST_KP/ST_KI/ST_KD) y las banderas BAN_PID_ACTIVO y
+ *   BAN_PID_CENTRANDO (girando en el lugar en una curva). Si el STM32 se reinicia,
+ *   vuelve a los valores guardados en su flash. El STM32 debe tener protocolo v0x06.
  *
  * Diseno: un solo hilo. Cada 20 ms se lee la trama de estado, se envian los
  * comandos pendientes y, si no se envio nada en 100 ms, un HEARTBEAT. Si la
@@ -273,6 +282,7 @@ public:
     void pedirCalibracion(uint8_t cmd);  /* CMD_CAL_REINICIAR o CMD_CAL_MEDIR */
     void pedirVelocidad(uint8_t niv);    /* 1..VEL_NIVELES; tambien en movimiento */
     void cambiarVelocidad(int delta);    /* +1 / -1 nivel (teclas + y -) */
+    void pedirPid(uint8_t cmd);          /* CMD_PID_*; tambien en movimiento (salvo GUARDAR) */
     void enviarStopAlSalir();
 
     /* Consultas para la pantalla */
@@ -454,8 +464,22 @@ void Enlace::comandoConfirmado(uint8_t res)
                        static_cast<unsigned>(n), static_cast<unsigned>(VEL_NIVELES),
                        static_cast<unsigned>(vel_nivel_pct(n)));
         else
-            msg_.poner(true, "ERROR: velocidad rechazada (%s). El firmware del STM32 debe ser v0x05.",
+            msg_.poner(true, "ERROR: velocidad rechazada (%s). El firmware del STM32 debe ser v0x05 o mas nuevo.",
                        resultado_nombre(res));
+    } else if (cmd_es_pid(c)) {
+        if (res == RES_OK) {
+            if (c == CMD_PID_GUARDAR)
+                msg_.poner(false, "PID guardado en la flash del STM32: se usa en los proximos encendidos.");
+            else if (c == CMD_PID_ACTIVAR || c == CMD_PID_DESACTIVAR)
+                msg_.poner(false, "PID %s.", c == CMD_PID_ACTIVAR ? "ACTIVADO" : "DESACTIVADO (correcciones de antes)");
+            else
+                msg_.poner(false, "PID: %s aplicado.", cmd_nombre(c));
+        } else if (res == RES_ERR_ESTADO) {
+            msg_.poner(true, "ERROR: para guardar el PID el carro tiene que estar detenido (STOP).");
+        } else {
+            msg_.poner(true, "ERROR: PID rechazado (%s). El firmware del STM32 debe ser v0x06.",
+                       resultado_nombre(res));
+        }
     } else if (c == CMD_CAL_REINICIAR) {
         if (res == RES_OK)
             avisarPasoCal("Calibracion iniciada desde NEGRO. ", st_.color);
@@ -704,6 +728,27 @@ void Enlace::cambiarVelocidad(int delta)
     pedirVelocidad(static_cast<uint8_t>(n));
 }
 
+void Enlace::pedirPid(uint8_t cmd)
+{
+    const uint64_t now = reloj::ahoraMs();
+    if (!cmd_es_pid(cmd)) return;
+    if (nivel(now) == 0) {
+        msg_.poner(true, "ERROR: sin comunicacion con el STM32; no se cambio el PID.");
+        return;
+    }
+    if (cmd == CMD_PID_GUARDAR && (estado_en_movimiento(st_.estado) || (startBloqueado_ && st_.estado == EST_IDLE))) {
+        msg_.poner(true, "ERROR: para guardar el PID el carro tiene que estar detenido. Presione STOP primero.");
+        return;
+    }
+    /* Los +/- se pueden repetir (cada uno es un paso): no se descartan los repetidos */
+    if (cola_.size() >= COLA_MAX) {
+        msg_.poner(true, "Espere: hay varios comandos en camino al STM32.");
+        return;
+    }
+    cola_.push_back(cmd);
+    msg_.poner(false, "Enviando %s...", cmd_nombre(cmd));
+}
+
 void Enlace::enviarStopAlSalir()
 {
     for (int i = 0; i < 3; i++) {                /* STOP es idempotente: 3 envios */
@@ -817,6 +862,30 @@ private:
 /* ============================================================================
  * 6. MENUS Y PANTALLA
  * ==========================================================================*/
+
+/* Opciones de la pantalla SETTINGS > Ajustar PID, en orden */
+struct OpcionPid { uint8_t cmd; const char* texto; };
+const OpcionPid OPC_PID[] = {
+    { CMD_PID_KP_MAS,    "Kp  +" },
+    { CMD_PID_KP_MENOS,  "Kp  -" },
+    { CMD_PID_KI_MAS,    "Ki  +" },
+    { CMD_PID_KI_MENOS,  "Ki  -" },
+    { CMD_PID_KD_MAS,    "Kd  +" },
+    { CMD_PID_KD_MENOS,  "Kd  -" },
+    { CMD_PID_FABRICA,   "Volver a los valores de fabrica" },
+    { CMD_PID_GUARDAR,   "Guardar en el STM32 (flash, solo detenido)" },
+    { CMD_PID_ACTIVAR,   "Activar / desactivar el PID" },   /* manda el que corresponda */
+};
+constexpr std::size_t N_OPC_PID = sizeof(OPC_PID) / sizeof(OPC_PID[0]);
+
+/* "8.00" (centesimas) / "0.004" (milesimas) */
+std::string pidValor(uint16_t v, unsigned escala)
+{
+    char t[16];
+    if (escala == 1000u) std::snprintf(t, sizeof t, "%u.%03u", v / 1000u, v % 1000u);
+    else                 std::snprintf(t, sizeof t, "%u.%02u", v / 100u, v % 100u);
+    return t;
+}
 class Interfaz {
 public:
     Interfaz(Enlace& enlace, Mensajes& msg) : enlace_(enlace), msg_(msg) {}
@@ -828,10 +897,11 @@ public:
 
 private:
     enum class Pantalla { Principal, Settings, Bifurcacion, ColRojo, ColVerde, ColConfirmar,
-                          Calibracion, Velocidad };
+                          Calibracion, Velocidad, Pid };
 
     void dibujarCalibracion(const estado_t& e, const char* avisoCfg);
     void dibujarIR(uint8_t ir);
+    void dibujarPid(const estado_t& e);
 
     uint8_t accRestanteVerde(int i) const;                 /* las 2 acciones que no tiene el rojo */
     uint8_t accAzul() const { return static_cast<uint8_t>(6u - accRojo_ - accVerde_); }  /* 1+2+3 = 6 */
@@ -873,13 +943,14 @@ int Interfaz::nOpciones() const
 {
     switch (pantalla_) {
     case Pantalla::Principal:    return 3;
-    case Pantalla::Settings:     return 4;
+    case Pantalla::Settings:     return 5;
     case Pantalla::Bifurcacion:  return 3;
     case Pantalla::ColRojo:      return 3;
     case Pantalla::ColVerde:     return 2;
     case Pantalla::ColConfirmar: return 2;
     case Pantalla::Calibracion:  return 2;   /* calibrando: Medir/Reiniciar; si no: Iniciar/Volver */
     case Pantalla::Velocidad:    return static_cast<int>(VEL_NIVELES);
+    case Pantalla::Pid:          return static_cast<int>(N_OPC_PID);
     }
     return 1;
 }
@@ -928,6 +999,7 @@ void Interfaz::manejarTecla(Tecla k)
         case Pantalla::Settings:     irA(Pantalla::Principal, 1); break;
         case Pantalla::Calibracion:  irA(Pantalla::Settings, 2); break;
         case Pantalla::Velocidad:    irA(Pantalla::Settings, 3); break;
+        case Pantalla::Pid:          irA(Pantalla::Settings, 4); break;
         case Pantalla::Bifurcacion:  irA(Pantalla::Settings, 0); break;
         case Pantalla::ColRojo:      irA(Pantalla::Settings, 1); break;
         case Pantalla::ColVerde:     irA(Pantalla::ColRojo, accRojo_ - 1); break;
@@ -947,6 +1019,7 @@ void Interfaz::manejarTecla(Tecla k)
             if (sel_ == 0)      irA(Pantalla::Bifurcacion, 0);
             else if (sel_ == 1) irA(Pantalla::ColRojo, 0);
             else if (sel_ == 2) irA(Pantalla::Calibracion, 0);
+            else if (sel_ == 4) irA(Pantalla::Pid, 0);
             else {
                 const uint8_t n = enlace_.estado().vel_nivel;
                 irA(Pantalla::Velocidad, vel_nivel_valido(n) ? n - 1 : VEL_NIVEL_DEFECTO - 1);
@@ -955,6 +1028,13 @@ void Interfaz::manejarTecla(Tecla k)
         case Pantalla::Velocidad:
             enlace_.pedirVelocidad(static_cast<uint8_t>(sel_ + 1));
             break;
+        case Pantalla::Pid: {
+            uint8_t c = OPC_PID[sel_].cmd;
+            if (c == CMD_PID_ACTIVAR && (enlace_.estado().banderas & BAN_PID_ACTIVO))
+                c = CMD_PID_DESACTIVAR;
+            enlace_.pedirPid(c);
+            break;
+        }
         case Pantalla::Calibracion:
             if (enlace_.estado().estado == EST_CALIBRACION) {
                 enlace_.pedirCalibracion(sel_ == 0 ? CMD_CAL_MEDIR : CMD_CAL_REINICIAR);
@@ -1051,6 +1131,15 @@ void Interfaz::dibujar(uint64_t now)
               static_cast<unsigned>(vel_nivel_pct(e.vel_nivel)));
         else
             p("Velocidad    : " AMAR_T "? (nivel %u invalido)" NORM_T FIN, static_cast<unsigned>(e.vel_nivel));
+        if (e.banderas & BAN_PID_ACTIVO)
+            p("Seguidor     : " VERDE_T "PID" NORM_T "  Kp %s  Ki %s  Kd %s%s" FIN,
+              pidValor(e.kp, PID_ESCALA_KP).c_str(), pidValor(e.ki, PID_ESCALA_KI).c_str(),
+              pidValor(e.kd, PID_ESCALA_KD).c_str(),
+              (e.banderas & BAN_PID_CENTRANDO) ? AMAR_T "   [curva: centrando]" NORM_T : "");
+        else
+            p("Seguidor     : correcciones simples (PID desactivado)  Kp %s  Ki %s  Kd %s" FIN,
+              pidValor(e.kp, PID_ESCALA_KP).c_str(), pidValor(e.ki, PID_ESCALA_KI).c_str(),
+              pidValor(e.kd, PID_ESCALA_KD).c_str());
         if (e.cfg_color)
             p("Colores      : [0x%02X] Rojo=%s, Verde=%s, Azul=%s" FIN, e.cfg_color,
               accion_nombre(color_accion(e.cfg_color, COLOR_ROJO)),
@@ -1080,6 +1169,7 @@ void Interfaz::dibujar(uint64_t now)
         opcion(2, "Calibrar sensor de color",
                e.estado == EST_CALIBRACION ? AMAR_T "   (en curso)" NORM_T : nullptr);
         opcion(3, "Ajustar velocidad");
+        opcion(4, "Ajustar PID", (e.banderas & BAN_PID_ACTIVO) ? nullptr : AMAR_T "   (PID desactivado)" NORM_T);
         break;
     case Pantalla::Velocidad:
         p(NEGR_T "SETTINGS > Ajustar velocidad" NORM_T "   (se puede cambiar en marcha)" FIN);
@@ -1095,6 +1185,9 @@ void Interfaz::dibujar(uint64_t now)
         break;
     case Pantalla::Calibracion:
         dibujarCalibracion(e, avisoCfg);
+        break;
+    case Pantalla::Pid:
+        dibujarPid(e);
         break;
     case Pantalla::Bifurcacion:
         p(NEGR_T "SETTINGS > Configurar bifurcaciones" NORM_T "%s" FIN, avisoCfg);
@@ -1144,6 +1237,30 @@ void Interfaz::dibujarIR(uint8_t ir)
         p("  S%u %s" NORM_T, static_cast<unsigned>(n),
           ir_ve_linea(ir, n) ? VERDE_T NEGR_T "[#]" : "[ ]");
     p("   (%s)" FIN, ir_texto(ir, txt));
+}
+
+void Interfaz::dibujarPid(const estado_t& e)
+{
+    const bool activo = (e.banderas & BAN_PID_ACTIVO) != 0;
+    p(NEGR_T "SETTINGS > Ajustar PID" NORM_T "   (se puede cambiar en marcha; guardar, solo detenido)" FIN);
+    p("    PID: %s" NORM_T "    Kp = " NEGR_T "%s" NORM_T "   Ki = " NEGR_T "%s" NORM_T
+      "   Kd = " NEGR_T "%s" NORM_T FIN,
+      activo ? VERDE_T "ACTIVO" : AMAR_T "DESACTIVADO",
+      pidValor(e.kp, PID_ESCALA_KP).c_str(), pidValor(e.ki, PID_ESCALA_KI).c_str(),
+      pidValor(e.kd, PID_ESCALA_KD).c_str());
+    p("    Pasos: Kp %s   Ki %s   Kd %s" FIN,
+      pidValor(PID_PASO_KP, PID_ESCALA_KP).c_str(), pidValor(PID_PASO_KI, PID_ESCALA_KI).c_str(),
+      pidValor(PID_PASO_KD, PID_ESCALA_KD).c_str());
+    p(FIN);
+    for (std::size_t i = 0; i < N_OPC_PID; i++) {
+        const char* texto = OPC_PID[i].texto;
+        if (OPC_PID[i].cmd == CMD_PID_ACTIVAR) texto = activo ? "Desactivar el PID" : "Activar el PID";
+        opcion(static_cast<int>(i), texto);
+    }
+    p(FIN);
+    p("    Como ajustar: Ki y Kd en 0, subir Kp hasta que siga bien las curvas (si zigzaguea," FIN);
+    p("    bajarlo un poco); despues subir Kd hasta que deje de zigzaguear (si tiembla, bajarlo);" FIN);
+    p("    Ki al final y chico, solo si en las rectas queda corrido. Luego \"Guardar\"." FIN);
 }
 
 void Interfaz::dibujarCalibracion(const estado_t& e, const char* avisoCfg)
@@ -1291,4 +1408,3 @@ int main(int argc, char** argv)
     }
     return app.ejecutar();
 }
-
