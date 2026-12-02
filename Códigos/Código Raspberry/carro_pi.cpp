@@ -35,17 +35,22 @@
  *
  * Velocidad (protocolo v0x05): SETTINGS > Ajustar velocidad, o las teclas + y -.
  *   9 niveles (CMD_VEL_1..CMD_VEL_9), del 60 % al 140 % de la velocidad base del
- *   STM32; el nivel 5 es el 100 %. Se puede cambiar tambien con el carro en marcha.
+ *   STM32; el nivel 5 es el 100 %. Solo se puede cambiar con el carro detenido.
  *   La trama de estado trae el nivel activo (ST_VEL). Si el STM32 se reinicia, la Pi
  *   le vuelve a mandar el nivel elegido.
  *
  * PID (protocolo v0x06): SETTINGS > Ajustar PID. Sube/baja Kp, Ki y Kd de a un paso
  *   (PID_PASO_KP/KI/KD), vuelve a los valores de fabrica, los guarda en la flash del
- *   STM32 (solo con el carro detenido) y activa/desactiva el PID. Todo menos "Guardar"
- *   se puede hacer con el carro en marcha. Los valores viven en el STM32: la trama de
+ *   STM32 y activa/desactiva el PID. Todo se hace solo con el carro detenido.
+ *   Los valores viven en el STM32: la trama de
  *   estado trae Kp, Ki, Kd (ST_KP/ST_KI/ST_KD) y las banderas BAN_PID_ACTIVO y
  *   BAN_PID_CENTRANDO (girando en el lugar en una curva). Si el STM32 se reinicia,
  *   vuelve a los valores guardados en su flash. El STM32 debe tener protocolo v0x06.
+ *
+ * Configuracion (enunciado): con el carro en marcha (desde START hasta STOP) no se
+ *   puede cambiar ninguna configuracion: el menu SETTINGS no se abre, las teclas + y -
+ *   no cambian la velocidad y se muestra un mensaje de error. El STM32 tambien rechaza
+ *   los comandos de configuracion en movimiento (RES_ERR_ESTADO).
  *
  * Diseno: un solo hilo. Cada 20 ms se lee la trama de estado, se envian los
  * comandos pendientes y, si no se envio nada en 100 ms, un HEARTBEAT. Si la
@@ -292,6 +297,12 @@ public:
     bool     startBloqueado() const { return startBloqueado_; }
     const char* ultimaCausa() const { return ultCausa_; }
 
+    /* Desde START hasta STOP (incluye START enviado sin confirmar): no se configura nada */
+    bool enMarcha() const
+    {
+        return estado_en_movimiento(st_.estado) || (startBloqueado_ && st_.estado == EST_IDLE);
+    }
+
 private:
     uint8_t seqSiguiente();
     void encolar(uint8_t cmd);
@@ -463,6 +474,8 @@ void Enlace::comandoConfirmado(uint8_t res)
             msg_.poner(false, "Velocidad aplicada: nivel %u/%u (%u %% de la base).",
                        static_cast<unsigned>(n), static_cast<unsigned>(VEL_NIVELES),
                        static_cast<unsigned>(vel_nivel_pct(n)));
+        else if (res == RES_ERR_ESTADO)
+            msg_.poner(true, "%s", MSG_ERR_MOVIMIENTO);
         else
             msg_.poner(true, "ERROR: velocidad rechazada (%s). El firmware del STM32 debe ser v0x05 o mas nuevo.",
                        resultado_nombre(res));
@@ -475,7 +488,7 @@ void Enlace::comandoConfirmado(uint8_t res)
             else
                 msg_.poner(false, "PID: %s aplicado.", cmd_nombre(c));
         } else if (res == RES_ERR_ESTADO) {
-            msg_.poner(true, "ERROR: para guardar el PID el carro tiene que estar detenido (STOP).");
+            msg_.poner(true, "%s", MSG_ERR_MOVIMIENTO);
         } else {
             msg_.poner(true, "ERROR: PID rechazado (%s). El firmware del STM32 debe ser v0x06.",
                        resultado_nombre(res));
@@ -701,6 +714,10 @@ void Enlace::pedirVelocidad(uint8_t niv)
         msg_.poner(true, "ERROR: sin comunicacion con el STM32; no se cambio la velocidad.");
         return;
     }
+    if (enMarcha()) {
+        msg_.poner(true, "%s", MSG_ERR_MOVIMIENTO);      /* no se envia nada al STM32 */
+        return;
+    }
     /* Solo el ultimo nivel pedido importa: se descartan los que esperan en la cola */
     for (uint8_t c = CMD_VEL_PRIMERO; c <= CMD_VEL_ULTIMO; c++) quitarDeCola(c);
     velDeseada_ = niv;
@@ -716,6 +733,10 @@ void Enlace::pedirVelocidad(uint8_t niv)
 
 void Enlace::cambiarVelocidad(int delta)
 {
+    if (enMarcha()) {
+        msg_.poner(true, "%s", MSG_ERR_MOVIMIENTO);      /* + y - tampoco en marcha */
+        return;
+    }
     /* Se parte del ultimo nivel pedido, para que varias pulsaciones seguidas se sumen */
     int n = vel_nivel_valido(velDeseada_) ? velDeseada_ : st_.vel_nivel;
     if (!vel_nivel_valido(static_cast<uint8_t>(n))) n = VEL_NIVEL_DEFECTO;
@@ -736,8 +757,8 @@ void Enlace::pedirPid(uint8_t cmd)
         msg_.poner(true, "ERROR: sin comunicacion con el STM32; no se cambio el PID.");
         return;
     }
-    if (cmd == CMD_PID_GUARDAR && (estado_en_movimiento(st_.estado) || (startBloqueado_ && st_.estado == EST_IDLE))) {
-        msg_.poner(true, "ERROR: para guardar el PID el carro tiene que estar detenido. Presione STOP primero.");
+    if (enMarcha()) {
+        msg_.poner(true, "%s", MSG_ERR_MOVIMIENTO);      /* no se envia nada al STM32 */
         return;
     }
     /* Los +/- se pueden repetir (cada uno es un paso): no se descartan los repetidos */
@@ -1012,7 +1033,10 @@ void Interfaz::manejarTecla(Tecla k)
         switch (pantalla_) {
         case Pantalla::Principal:
             if (sel_ == 0)      enlace_.pedirStart();
-            else if (sel_ == 1) irA(Pantalla::Settings, 0);
+            else if (sel_ == 1) {
+                if (enlace_.enMarcha()) msg_.poner(true, "%s", MSG_ERR_MOVIMIENTO);
+                else                    irA(Pantalla::Settings, 0);
+            }
             else                enlace_.pedirStop();
             break;
         case Pantalla::Settings:
@@ -1172,7 +1196,7 @@ void Interfaz::dibujar(uint64_t now)
         opcion(4, "Ajustar PID", (e.banderas & BAN_PID_ACTIVO) ? nullptr : AMAR_T "   (PID desactivado)" NORM_T);
         break;
     case Pantalla::Velocidad:
-        p(NEGR_T "SETTINGS > Ajustar velocidad" NORM_T "   (se puede cambiar en marcha)" FIN);
+        p(NEGR_T "SETTINGS > Ajustar velocidad" NORM_T "   (solo con el carro detenido)" FIN);
         for (int i = 0; i < static_cast<int>(VEL_NIVELES); i++) {
             const uint8_t n = static_cast<uint8_t>(i + 1);
             char t[64];
@@ -1242,7 +1266,7 @@ void Interfaz::dibujarIR(uint8_t ir)
 void Interfaz::dibujarPid(const estado_t& e)
 {
     const bool activo = (e.banderas & BAN_PID_ACTIVO) != 0;
-    p(NEGR_T "SETTINGS > Ajustar PID" NORM_T "   (se puede cambiar en marcha; guardar, solo detenido)" FIN);
+    p(NEGR_T "SETTINGS > Ajustar PID" NORM_T "   (solo con el carro detenido)" FIN);
     p("    PID: %s" NORM_T "    Kp = " NEGR_T "%s" NORM_T "   Ki = " NEGR_T "%s" NORM_T
       "   Kd = " NEGR_T "%s" NORM_T FIN,
       activo ? VERDE_T "ACTIVO" : AMAR_T "DESACTIVADO",
