@@ -86,7 +86,11 @@ volatile uint8_t       inter_fase    = 0;   // 0 nada, 1 avanzando, 2 girando
 volatile unsigned long t_inter       = 0;   // inicio de la fase actual
 volatile bool          inter_s3_salio = false;   // girando: S3 ya dejó la línea vieja
 volatile bool          inter_armada  = true;     // se puede detectar una intersección nueva
-volatile uint8_t       inter_evento  = 0;   // para loop: 1 detectada, 2 gira, 3 S3 la encontró, 4 giro máximo
+volatile uint8_t       inter_evento  = 0;   // para loop: 1 detectada, 2 gira, 3 S3 la encontró, 4 giro máximo, 5 ignorada
+// Tiempo muerto de PB9: después de una activación, se ignoran las siguientes durante este
+// tiempo (contado desde la detección). Mientras dura la maniobra ya se ignoran igual.
+const unsigned long T_MUERTO_INTER_MS = 2000;
+volatile unsigned long t_ult_inter = 0;          // última activación aceptada (0 = ninguna)
 
 // --- Velocidades (PWM en IN1 e IN3, 0 a PWM_MAX) ---
 const uint16_t PWM_MAX  = 65535;
@@ -249,6 +253,17 @@ const unsigned long T_BLOQUEO_BIF_MS  = 6000;
 //   BIF_PRIORIDAD 0 = como antes.
 #define BIF_PRIORIDAD 1
 const unsigned long T_BIF_POSIBLE_MS  = 150;
+// NO PASARSE A LA OTRA RAMA
+//   Justo después de la Y las dos ramas siguen pegadas: con la rama elegida en S3 la otra
+//   todavía se ve en S2 (o S4), p. ej. 01100, y eso es UN solo grupo. La bifurcación se daba
+//   por terminada y el PID promediaba S2+S3 (e = -500): giraba hacia la otra rama.
+//   Con BIF_SOLO_LADO 1:
+//   - Durante la bifurcación nunca corrige hacia el lado contrario al elegido (va recto).
+//   - Mientras dura el bloqueo (T_BLOQUEO_BIF_MS desde la detección), el seguimiento normal
+//     solo mira la rama del lado elegido: el grupo de más a ese lado y, si pasa por S3, sin
+//     sus sensores del otro lado de S3. Una línea que está solo del otro lado sí se corrige.
+//   BIF_SOLO_LADO 0 = como antes.
+#define BIF_SOLO_LADO 1
 const uint8_t CFG_COLOR_PRUEBA = CMD_COL_FRE_RET_VEL;   // R=Frenar G=Retroceder B=Velocidad
 const uint8_t CFG_BIF_PRUEBA   = CMD_BIF_SENSADO;       // los mismos que pone la Pi por defecto
 
@@ -531,6 +546,7 @@ volatile bool    bif_es_union  = false;         // la detección actual es la un
 volatile bool    union_pendiente = false;       // hubo una bifurcación: la próxima es la unión
 volatile unsigned long t_fin_bif = 0;           // cuándo terminó la última bifurcación
 volatile int8_t  lado_ult_bif = 0;              // lado que se eligió en la última bifurcación
+volatile int8_t  lado_post_bif = 0;             // lado a respetar durante el bloqueo (0 = ninguno)
 volatile uint8_t bif_evento = 0;                // para loop: 1 detectada, 2 lado decidido, 3 terminó, 4 unión
 volatile uint8_t bif_ir = 0;                    // IR al detectarla (para el aviso)
 volatile bool    fin_reversa = false;           // lo levanta ISR_FinAccion; lo atiende loop
@@ -609,6 +625,7 @@ int8_t elegir_lado_bif(uint8_t ir);
 void terminar_bifurcacion();
 uint8_t contar_ramas(uint8_t ir);
 uint8_t rama_del_lado(uint8_t ir, int8_t lado);
+uint8_t ir_del_lado(uint8_t ir, int8_t lado);
 void imprimir_config();
 void temporizador_config(timer_dev *t, voidFuncPtr isr);
 void temporizador_iniciar(timer_dev *t, uint32_t ms);
@@ -877,7 +894,7 @@ void loop() {
 #if MODO_SIN_PI
     else {
     bool detenido = detenido_o_calibrando();
-    if (c == 's' && estado == EST_IDLE) arrancar();
+    if (c == 's' && estado == EST_IDLE) { arranco = true; arrancar(); }   // ya no hace falta el arranque automático
     else if (c == 'x' && estado != EST_CALIBRACION) detener(EST_IDLE);
     else if ((c >= '1' && c <= '6') || c == 'i' || c == 'd' || c == 'n' || c == '<' || c == '>') {
       if (!detenido) Consola.println(F("[CONFIG] ERROR: solo se puede configurar con el carro detenido ('x')."));
@@ -956,7 +973,8 @@ void loop() {
     else if (ev == 2) Consola.println(lado_inter < 0 ? F("[INTER] Gira a la IZQUIERDA (motor izquierdo apagado)")
                                                      : F("[INTER] Gira a la DERECHA (motor derecho apagado)"));
     else if (ev == 3) Consola.println(F("[INTER] S3 encontró la línea: sigue normal"));
-    else              Consola.println(F("[INTER] Giro demasiado largo sin encontrar la línea: sigue normal"));
+    else if (ev == 4) Consola.println(F("[INTER] Giro demasiado largo sin encontrar la línea: sigue normal"));
+    else              Consola.println(F("[INTER] Activación ignorada: dentro del tiempo muerto"));
   }
 
   // 1) Ejecutar los comandos que llegaron por I2C, en orden
@@ -1247,8 +1265,13 @@ void ISR_Linea() {
         } else if (m & IR_S3_BIT) {       // la rama elegida está en S3: recto
           set_motors(v, v, "BIF_RECTO");
         } else {                          // en S1/S2: izquierda; en S4/S5: derecha
-          ultimo_lado = (m & (IR_EXT_IZQ | IR_S2_BIT)) ? -1 : +1;
-          girar_hacia(ultimo_lado, vg, "BIF_GIRA_IZQ", "BIF_GIRA_DER");
+          const int8_t lado_m = (m & (IR_EXT_IZQ | IR_S2_BIT)) ? -1 : +1;
+          if (BIF_SOLO_LADO && lado_m != lado_bif) {
+            set_motors(v, v, "BIF_RECTO");    // está hacia el otro lado: puede ser la otra rama
+          } else {
+            ultimo_lado = lado_m;
+            girar_hacia(lado_m, vg, "BIF_GIRA_IZQ", "BIF_GIRA_DER");
+          }
         }
         return;
       }
@@ -1274,24 +1297,31 @@ void ISR_Linea() {
   }
 #endif
 
+  // Durante el bloqueo después de una bifurcación: solo la rama del lado elegido
+  uint8_t irs = ir;
+#if BIF_SOLO_LADO
+  if (est == EST_RUN && lado_post_bif != 0 && bloqueada) irs = ir_del_lado(ir, lado_post_bif);
+#endif
+
   // Seguimiento normal con el PID (si está activo)
   if (pid_activo) {
-    pid_seguir(ir);
+    pid_seguir(irs);
     return;
   }
 
   // Sin PID: S3 recto; S2/S4 corrigen; S1/S5 solos corrigen igual (línea muy a un lado).
   // Si dos sensores opuestos ven línea a la vez, manda el de la izquierda.
-  if (ir & IR_S3_BIT) {
+  const uint8_t ir_lado = irs;
+  if (ir_lado & IR_S3_BIT) {
     ultimo_lado = 0;                    // centrado: los dos a vel_avance (normal o rápida)
     set_motors(v, v, "AVANZA");
   }
-  else if (ir & (IR_S2_BIT | IR_S4_BIT)) {
-    ultimo_lado = (ir & IR_S2_BIT) ? -1 : +1;
+  else if (ir_lado & (IR_S2_BIT | IR_S4_BIT)) {
+    ultimo_lado = (ir_lado & IR_S2_BIT) ? -1 : +1;
     girar_hacia(ultimo_lado, vg, "CORRIGE_IZQ", "CORRIGE_DER");
   }
-  else if (ir) {                        // solo S1 y/o S5
-    ultimo_lado = (ir & IR_EXT_IZQ) ? -1 : +1;
+  else if (ir_lado) {                   // solo S1 y/o S5
+    ultimo_lado = (ir_lado & IR_EXT_IZQ) ? -1 : +1;
     girar_hacia(ultimo_lado, vg, "EXTREMO_IZQ", "EXTREMO_DER");
   }
   else {
@@ -1325,9 +1355,14 @@ void ISR_Interseccion() {
     return;
   }
   if (!inter_armada || inter_fase != 0 || estado != EST_RUN) return;
+  if (t_ult_inter != 0 && millis() - t_ult_inter < T_MUERTO_INTER_MS) {
+    inter_evento = 5;                    // dentro del tiempo muerto: se ignora
+    return;
+  }
   inter_armada = false;
   inter_fase = 1;
   t_inter = millis();
+  t_ult_inter = marca_tiempo(t_inter);   // empieza el tiempo muerto
   inter_evento = 1;
   ISR_Linea();                           // empieza a avanzar ya
 }
@@ -1374,6 +1409,7 @@ int8_t elegir_lado_bif(uint8_t ir) {
 void terminar_bifurcacion() {
   estado = EST_RUN;
   bif_evento = 3;
+  lado_post_bif = lado_bif;             // durante el bloqueo se sigue respetando este lado
   if (bif_es_union) {
     union_pendiente = false;            // ya se pasó la unión
   } else {
@@ -1408,6 +1444,16 @@ uint8_t rama_del_lado(uint8_t ir, int8_t lado) {
     while (i >= 0 && !((ir >> i) & 1u)) i--;
     while (i >= 0 && ((ir >> i) & 1u)) { m |= (uint8_t)(1u << i); i--; }
   }
+  return m;
+}
+
+// La rama del lado elegido: el grupo de más a ese lado y, si ese grupo pasa por S3, sin sus
+// sensores del otro lado de S3 (la otra rama todavía pegada). Ej. lado derecho: 01100 -> 00100,
+// 01010 -> 00010; una línea solo del otro lado (01000) se deja igual.
+uint8_t ir_del_lado(uint8_t ir, int8_t lado) {
+  uint8_t m = rama_del_lado(ir, lado);
+  if (m & IR_S3_BIT)
+    m &= (lado > 0) ? (uint8_t)(IR_S3_BIT | IR_S4_BIT | IR_EXT_DER) : (uint8_t)(IR_EXT_IZQ | IR_S2_BIT | IR_S3_BIT);
   return m;
 }
 
@@ -2272,6 +2318,7 @@ void arrancar() {
   union_pendiente = false;
   t_bloqueo_bif = 0;                              // cada recorrido empieza sin bloqueo
   t_bif_posible = 0;
+  lado_post_bif = 0;
   estado = EST_RUN;
   ISR_Linea();
   interrupts();
@@ -2300,6 +2347,7 @@ void cancelar_acciones() {
   puente = false;
   inter_fase = 0;                                 // sin maniobra de intersección pendiente
   inter_armada = true;
+  t_ult_inter = 0;                                // cada recorrido empieza sin tiempo muerto
 }
 
 // Carro quieto en IDLE o calibrando: se acepta configuración de colores y bifurcación
