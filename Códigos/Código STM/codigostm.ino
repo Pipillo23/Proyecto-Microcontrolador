@@ -76,7 +76,7 @@ inline int leer_s1() {
 //   Para volver a detectar otra intersección, el sensor tiene que desactivarse antes.
 // El estado sigue siendo RUN (la Pi y el watchdog lo ven en movimiento, como siempre).
 const int IR_INTER = PB9;
-const int INTER_ACTIVO = HIGH;             // nivel del sensor cuando ve la marca (LOW si es activo en bajo)
+const int INTER_ACTIVO = LOW;             // nivel del sensor cuando ve la marca (LOW si es activo en bajo)
 const int8_t LADO_INTER = -1;              // -1 = izquierda, +1 = derecha
 const unsigned long T_INTER_AVANCE_MS   = 200;    // "un poco" hacia adelante
 const unsigned long T_INTER_MAX_GIRO_MS = 3000;   // seguridad: giro máximo
@@ -231,6 +231,10 @@ const unsigned long T_UNA_RAMA_MS     = 250;
 const unsigned long T_MAX_BIF_MS      = 1500;
 const unsigned long T_REARME_BIF_MS   = 400;
 const unsigned long T_UNION_MS        = 5000;
+// Después de detectar una bifurcación (o una unión), durante T_BLOQUEO_BIF_MS no se acepta
+// otra bifurcación NUEVA: dos grupos de líneas se siguen con el seguimiento normal.
+// La UNIÓN de las ramas sí se detecta dentro de ese lapso (para seguir el mismo lado).
+const unsigned long T_BLOQUEO_BIF_MS  = 6000;
 const uint8_t CFG_COLOR_PRUEBA = CMD_COL_FRE_RET_VEL;   // R=Frenar G=Retroceder B=Velocidad
 const uint8_t CFG_BIF_PRUEBA   = CMD_BIF_SENSADO;       // los mismos que pone la Pi por defecto
 
@@ -504,6 +508,7 @@ volatile bool    bif_armada = true;             // se puede detectar una bifurca
 volatile unsigned long t_dos_ramas = 0;         // desde cuándo se ven dos ramas (0 = no se ven)
 volatile unsigned long t_una_rama  = 0;         // desde cuándo se ve una sola rama o ninguna (0 = se ven dos)
 volatile unsigned long t_bif       = 0;         // cuándo se detectó la bifurcación
+volatile unsigned long t_bloqueo_bif = 0;       // última detección, para T_BLOQUEO_BIF_MS (0 = sin bloqueo)
 volatile bool    bif_es_union  = false;         // la detección actual es la unión de las ramas
 volatile bool    union_pendiente = false;       // hubo una bifurcación: la próxima es la unión
 volatile unsigned long t_fin_bif = 0;           // cuándo terminó la última bifurcación
@@ -1158,7 +1163,9 @@ void ISR_Linea() {
 
   // Bifurcación o unión (ver T_CONFIRMA_BIF_MS): dos ramas separadas durante T_CONFIRMA_BIF_MS
   if (est == EST_RUN) {
-    if (n_ramas >= 2 && bif_armada) {
+    const bool es_union  = union_pendiente && ahora_l - t_fin_bif < T_UNION_MS;
+    const bool bloqueada = t_bloqueo_bif != 0 && ahora_l - t_bloqueo_bif < T_BLOQUEO_BIF_MS;
+    if (n_ramas >= 2 && bif_armada && (es_union || !bloqueada)) {
       if (t_dos_ramas == 0) t_dos_ramas = marca_tiempo(ahora_l);
       if (ahora_l - t_dos_ramas < T_CONFIRMA_BIF_MS) {
         set_motors(v, v, "BIF_CONFIRMA");   // recto mientras se confirma (no girar a una rama)
@@ -1167,8 +1174,9 @@ void ISR_Linea() {
       bif_armada = false;                 // no volver a detectar la misma bifurcación
       t_dos_ramas = 0;
       t_bif = ahora_l;
+      t_bloqueo_bif = marca_tiempo(ahora_l);  // empieza el lapso sin bifurcaciones nuevas
       bif_ir = ir;
-      if (union_pendiente && ahora_l - t_fin_bif < T_UNION_MS) {
+      if (es_union) {
         bif_es_union = true;              // las ramas se juntan: seguir la rama por la que viene
         lado_bif = lado_ult_bif;
         bif_evento = 4;
@@ -2218,6 +2226,7 @@ void arrancar() {
   t_una_rama = 0;
   bif_es_union = false;
   union_pendiente = false;
+  t_bloqueo_bif = 0;                              // cada recorrido empieza sin bloqueo
   estado = EST_RUN;
   ISR_Linea();
   interrupts();
