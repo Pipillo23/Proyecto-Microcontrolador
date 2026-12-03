@@ -653,7 +653,7 @@ void Enlace::comandoConfirmado(uint8_t res)
         } else {
             startBloqueado_ = false;
             if (res == RES_ERR_SIN_CONFIG)
-                msg_.poner(true, "ERROR: START rechazado, falta configurar colores o bifurcacion.");
+                msg_.poner(true, "ERROR: START rechazado, falta configuracion en el STM32 (colores).");
             else if (res == RES_ERR_ESTADO)
                 msg_.poner(true, "ERROR: START rechazado: el carro esta en %s, presione STOP primero.",
                            estado_nombre(st_.estado));
@@ -1195,7 +1195,7 @@ int Interfaz::nOpciones() const
 {
     switch (pantalla_) {
     case Pantalla::Principal:    return 3;
-    case Pantalla::Settings:     return 6;
+    case Pantalla::Settings:     return 5;
     case Pantalla::Bifurcacion:  return 3;
     case Pantalla::Interseccion: return 2;
     case Pantalla::ColRojo:      return 3;
@@ -1250,12 +1250,12 @@ void Interfaz::manejarTecla(Tecla k)
     case Tecla::Esc:
         switch (pantalla_) {
         case Pantalla::Settings:     irA(Pantalla::Principal, 1); break;
-        case Pantalla::Calibracion:  irA(Pantalla::Settings, 2); break;
-        case Pantalla::Velocidad:    irA(Pantalla::Settings, 3); break;
-        case Pantalla::Pid:          irA(Pantalla::Settings, 4); break;
-        case Pantalla::Bifurcacion:  irA(Pantalla::Settings, 0); break;
-        case Pantalla::Interseccion: irA(Pantalla::Settings, 5); break;
-        case Pantalla::ColRojo:      irA(Pantalla::Settings, 1); break;
+        case Pantalla::Calibracion:  irA(Pantalla::Settings, 1); break;
+        case Pantalla::Velocidad:    irA(Pantalla::Settings, 2); break;
+        case Pantalla::Pid:          irA(Pantalla::Settings, 3); break;
+        case Pantalla::Bifurcacion:  irA(Pantalla::Settings, 0); break;   /* pantalla oculta en el menu */
+        case Pantalla::Interseccion: irA(Pantalla::Settings, 4); break;
+        case Pantalla::ColRojo:      irA(Pantalla::Settings, 0); break;
         case Pantalla::ColVerde:     irA(Pantalla::ColRojo, accRojo_ - 1); break;
         case Pantalla::ColConfirmar: irA(Pantalla::ColVerde, 0); break;
         default: break;
@@ -1273,11 +1273,11 @@ void Interfaz::manejarTecla(Tecla k)
             else                enlace_.pedirStop();
             break;
         case Pantalla::Settings:
-            if (sel_ == 0)      irA(Pantalla::Bifurcacion, 0);
-            else if (sel_ == 1) irA(Pantalla::ColRojo, 0);
-            else if (sel_ == 2) irA(Pantalla::Calibracion, 0);
-            else if (sel_ == 4) irA(Pantalla::Pid, 0);
-            else if (sel_ == 5)
+            /* "Configurar bifurcaciones" se quito del menu (la pantalla y la logica siguen) */
+            if (sel_ == 0)      irA(Pantalla::ColRojo, 0);
+            else if (sel_ == 1) irA(Pantalla::Calibracion, 0);
+            else if (sel_ == 3) irA(Pantalla::Pid, 0);
+            else if (sel_ == 4)
                 irA(Pantalla::Interseccion, interDeEstado(enlace_.estado()) == CMD_INTER_DERECHA ? 1 : 0);
             else {
                 const uint8_t n = enlace_.estado().vel_nivel;
@@ -1300,7 +1300,7 @@ void Interfaz::manejarTecla(Tecla k)
             } else if (sel_ == 0) {
                 enlace_.pedirCalibracion(CMD_CAL_REINICIAR);   /* empieza desde NEGRO */
             } else {
-                irA(Pantalla::Settings, 2);
+                irA(Pantalla::Settings, 1);
             }
             break;
         case Pantalla::Bifurcacion:
@@ -1321,9 +1321,9 @@ void Interfaz::manejarTecla(Tecla k)
             if (sel_ == 0) {
                 uint8_t c = color_cmd_desde_acciones(accRojo_, accVerde_, accAzul());
                 if (c) enlace_.pedirConfig(c);
-                irA(Pantalla::Settings, 1);
+                irA(Pantalla::Settings, 0);
             } else {
-                irA(Pantalla::Settings, 1);
+                irA(Pantalla::Settings, 0);
                 msg_.poner(false, "Configuracion de colores cancelada.");
             }
             break;
@@ -1405,8 +1405,6 @@ void Interfaz::dibujar(uint64_t now)
               accion_nombre(color_accion(e.cfg_color, COLOR_AZUL)));
         else
             p("Colores      : (sin configurar)" FIN);
-        if (e.cfg_bif) p("Bifurcacion  : [0x%02X] %s" FIN, e.cfg_bif, bif_nombre(e.cfg_bif));
-        else           p("Bifurcacion  : (sin configurar)" FIN);
         p("Interseccion : [0x%02X] %s" FIN, interDeEstado(e), inter_nombre(interDeEstado(e)));
         p("Config Pi    : %s%s" NORM_T FIN, enlace_.rutaConfig().c_str(),
           enlace_.restauracionPausada() ? ROJO_T "   [no se pudo aplicar al STM32]"
@@ -1427,13 +1425,12 @@ void Interfaz::dibujar(uint64_t now)
         break;
     case Pantalla::Settings:
         p(NEGR_T "SETTINGS" NORM_T "%s" FIN, avisoCfg);
-        opcion(0, "Configurar bifurcaciones");
-        opcion(1, "Configurar colores");
-        opcion(2, "Calibrar sensor de color",
+        opcion(0, "Configurar colores");
+        opcion(1, "Calibrar sensor de color",
                e.estado == EST_CALIBRACION ? AMAR_T "   (en curso)" NORM_T : nullptr);
-        opcion(3, "Ajustar velocidad");
-        opcion(4, "Ajustar PID", (e.banderas & BAN_PID_ACTIVO) ? nullptr : AMAR_T "   (PID desactivado)" NORM_T);
-        opcion(5, "Lado de giro en intersecciones");
+        opcion(2, "Ajustar velocidad");
+        opcion(3, "Ajustar PID", (e.banderas & BAN_PID_ACTIVO) ? nullptr : AMAR_T "   (PID desactivado)" NORM_T);
+        opcion(4, "Lado de giro en intersecciones");
         break;
     case Pantalla::Velocidad:
         p(NEGR_T "SETTINGS > Ajustar velocidad" NORM_T "   (solo con el carro detenido)" FIN);
