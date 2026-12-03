@@ -69,7 +69,7 @@ inline int leer_s1() {
 // --- Sensor de INTERSECCIÓN (aparte de la cinta) en PB9 (EXTI9, tolera 5 V) ---
 // Cuando se activa (con el carro en RUN):
 //   1) avanza recto T_INTER_AVANCE_MS ("INTER_AVANZA" en el log)
-//   2) gira hacia LADO_INTER con un motor apagado y el otro a VEL_INTER_GIRO
+//   2) gira hacia lado_inter (lo elige la interfaz) con un motor apagado y el otro a VEL_INTER_GIRO
 //      ("INTER_GIRA_IZQ" / "INTER_GIRA_DER"), hasta que S3 deja de ver la línea y la
 //      vuelve a encontrar; ahí sigue la línea normal (PID).
 //   Si el giro dura más de T_INTER_MAX_GIRO_MS, sigue igual con el seguimiento normal.
@@ -77,7 +77,9 @@ inline int leer_s1() {
 // El estado sigue siendo RUN (la Pi y el watchdog lo ven en movimiento, como siempre).
 const int IR_INTER = PB9;
 const int INTER_ACTIVO = LOW;             // nivel del sensor cuando ve la marca (LOW si es activo en bajo)
-const int8_t LADO_INTER = -1;              // -1 = izquierda, +1 = derecha
+const int8_t LADO_INTER = -1;              // al encender: -1 = izquierda, +1 = derecha
+                                           // (después lo elige la Pi: CMD_INTER_IZQUIERDA/DERECHA)
+volatile int8_t lado_inter = LADO_INTER;   // lado de giro en uso (lo cambia la interfaz)
 const unsigned long T_INTER_AVANCE_MS   = 200;    // "un poco" hacia adelante
 const unsigned long T_INTER_MAX_GIRO_MS = 3000;   // seguridad: giro máximo
 volatile uint8_t       inter_fase    = 0;   // 0 nada, 1 avanzando, 2 girando
@@ -186,7 +188,8 @@ const uint16_t PID_MAGICO     = 0x51D0;
 //   - Kp, Ki y Kd (cada +/- de la Pi o del Monitor Serie; "Guardar" ya no hace falta)
 //   - calibración del sensor de color (al terminar los 5 pasos)
 // Direcciones virtuales: 0x10..0x26 calibración, 0x60 mágico PID + 0x61..0x63 Kp/Ki/Kd,
-// 0x70 mágico config + 0x71 colores, 0x72 bifurcación, 0x73 nivel vel, 0x74 PID activo.
+// 0x70 mágico config + 0x71 colores, 0x72 bifurcación, 0x73 nivel vel, 0x74 PID activo,
+// 0x75 lado de la intersección (0 izquierda, 1 derecha).
 // Cada valor se valida al cargarlo. Subir el programa con el ST-Link NO borra estas
 // páginas mientras el programa ocupe menos de 62 KB (ver FLASH_CAL_PAG0).
 const uint16_t DIR_CFG_MAGICO = 0x70;
@@ -235,6 +238,17 @@ const unsigned long T_UNION_MS        = 5000;
 // otra bifurcación NUEVA: dos grupos de líneas se siguen con el seguimiento normal.
 // La UNIÓN de las ramas sí se detecta dentro de ese lapso (para seguir el mismo lado).
 const unsigned long T_BLOQUEO_BIF_MS  = 6000;
+// PRIORIDAD DE LA BIFURCACIÓN SOBRE EL SEGUIMIENTO
+//   Al empezar una Y la cinta se ensancha antes de separarse en dos ramas. Con 3 sensores
+//   seguidos (p. ej. 00111) el PID ya giraba fuerte hacia esa rama (e = +1000: rueda interior
+//   en reversa) y el carro se metía en ella sin llegar a ver las dos ramas separadas.
+//   Con BIF_PRIORIDAD 1, mientras se puede detectar una bifurcación, si se ven 3 o más
+//   sensores seguidos con S3 el carro va RECTO ("BIF_POSIBLE") como mucho T_BIF_POSIBLE_MS,
+//   esperando que las ramas se separen. Si la cinta vuelve a ser angosta, sigue normal.
+//   Además, dentro de una bifurcación la regla de "mancha ancha" ya no manda.
+//   BIF_PRIORIDAD 0 = como antes.
+#define BIF_PRIORIDAD 1
+const unsigned long T_BIF_POSIBLE_MS  = 150;
 const uint8_t CFG_COLOR_PRUEBA = CMD_COL_FRE_RET_VEL;   // R=Frenar G=Retroceder B=Velocidad
 const uint8_t CFG_BIF_PRUEBA   = CMD_BIF_SENSADO;       // los mismos que pone la Pi por defecto
 
@@ -401,18 +415,21 @@ const uint32_t CUENTA_MAX_COLOR = (256u - (uint8_t)COLOR_T_INTEGRACION) * 1024u;
 
 // Cómo se entera el STM32 de que hay una medición nueva:
 //   1 = POR INTERRUPCIÓN: el pin INT del TCS34725 baja al terminar cada medición
-//       (registro PERS = 0 + AIEN). Cablear INT -> PA8. La ISR solo levanta una
-//       bandera; la lectura I2C se hace en loop. Si se pierde un flanco, cada
-//       T_RESPALDO_COLOR_MS se consulta el registro STATUS para recuperarse.
+//       (registro PERS = 0 + AIEN). Cablear INT -> PA8 (y GND común). La ISR solo levanta
+//       una bandera; la lectura I2C se hace en loop. Además, como respaldo, cada
+//       T_TICK_MS se consulta el registro STATUS igual que sin INT: si el cable INT
+//       falla, los colores se siguen leyendo (antes el respaldo era cada 100 ms y con
+//       eso no alcanzaba a confirmar ningún color). En el Monitor, "INT: n" cuenta los
+//       flancos que llegan: si se queda en 0, el INT no está llegando a PA8.
 //   0 = POR TIEMPO: sin cable INT. La interrupción de TIM1 (cada T_TICK_MS)
 //       levanta una bandera y loop consulta el bit AINT del registro STATUS; si hay
 //       medición nueva, la lee. Así no se lee dos veces la misma medición.
 // TIM1 corre SIEMPRE como base de tiempo de 5 ms (ISR_Tick): además del sondeo del color,
 // termina la velocidad rápida y el puente, porque no queda otro temporizador libre.
-#define COLOR_POR_INTERRUPCION 0
+#define COLOR_POR_INTERRUPCION 1
 const int COLOR_INT = PA8;       // INT del TCS34725 (solo con COLOR_POR_INTERRUPCION 1): open-drain,
                                  // activo en bajo. EXTI8 no choca con los IR (EXTI 10, 12, 13, 14 y 15)
-const unsigned long T_RESPALDO_COLOR_MS = 100;
+volatile uint16_t n_int_color = 0;               // flancos del INT recibidos (diagnóstico)
 const unsigned long T_TICK_MS           = 5;     // período de TIM1 (base de tiempo)
 #define TIM_TICK TIMER1                          // TIM1 (TIM2 PWM, TIM3 acciones, TIM4 bifurcación)
 volatile bool color_listo = false;               // la levanta ISR_Color
@@ -509,6 +526,7 @@ volatile unsigned long t_dos_ramas = 0;         // desde cuándo se ven dos rama
 volatile unsigned long t_una_rama  = 0;         // desde cuándo se ve una sola rama o ninguna (0 = se ven dos)
 volatile unsigned long t_bif       = 0;         // cuándo se detectó la bifurcación
 volatile unsigned long t_bloqueo_bif = 0;       // última detección, para T_BLOQUEO_BIF_MS (0 = sin bloqueo)
+volatile unsigned long t_bif_posible = 0;       // desde cuándo la cinta se ve ancha (0 = no)
 volatile bool    bif_es_union  = false;         // la detección actual es la unión de las ramas
 volatile bool    union_pendiente = false;       // hubo una bifurcación: la próxima es la unión
 volatile unsigned long t_fin_bif = 0;           // cuándo terminó la última bifurcación
@@ -707,7 +725,7 @@ void setup() {
 #if COLOR_POR_INTERRUPCION
   pinMode(COLOR_INT, INPUT_PULLUP);                // INT es open-drain: necesita pull-up
   attachInterrupt(COLOR_INT, ISR_Color, FALLING);
-  Consola.println(F("[INFO] Color por interrupción (INT del TCS34725 en PA8)."));
+  Consola.println(F("[INFO] Color por interrupción (INT del TCS34725 en PA8) y sondeo de respaldo cada 5 ms."));
 #else
   Consola.print(F("[INFO] Color por tiempo: TIM1 consulta el sensor cada "));
   Consola.print(T_TICK_MS); Consola.println(F(" ms."));
@@ -821,6 +839,7 @@ void loop() {
   //   's' arranca, 'x' detiene
   //   '1'..'6' acciones de los colores (CMD_COL_FRE_RET_VEL ... CMD_COL_VEL_RET_FRE)
   //   'i' bifurcación a la izquierda, 'd' a la derecha, 'n' por sensado (solo detenido)
+  //   '<' intersección a la izquierda, '>' a la derecha (solo detenido)
   //   'R', 'G', 'B' simulan pasar sobre un segmento de ese color (prueba sin pista)
   //   'p' muestra la configuración
   if (Consola.available()) {
@@ -860,10 +879,11 @@ void loop() {
     bool detenido = detenido_o_calibrando();
     if (c == 's' && estado == EST_IDLE) arrancar();
     else if (c == 'x' && estado != EST_CALIBRACION) detener(EST_IDLE);
-    else if ((c >= '1' && c <= '6') || c == 'i' || c == 'd' || c == 'n') {
+    else if ((c >= '1' && c <= '6') || c == 'i' || c == 'd' || c == 'n' || c == '<' || c == '>') {
       if (!detenido) Consola.println(F("[CONFIG] ERROR: solo se puede configurar con el carro detenido ('x')."));
       else {
         if (c >= '1' && c <= '6') cfg_color = (uint8_t)(CMD_COL_PRIMERO + (c - '1'));
+        else if (c == '<' || c == '>') lado_inter = (c == '>') ? +1 : -1;
         else cfg_bif = (c == 'i') ? CMD_BIF_IZQUIERDA : (c == 'd') ? CMD_BIF_DERECHA : CMD_BIF_SENSADO;
         cfg_guardar();
         c = 'p';
@@ -933,7 +953,7 @@ void loop() {
     uint8_t ev = inter_evento; inter_evento = 0;
     interrupts();
     if (ev == 1)      Consola.println(F("[INTER] Intersección detectada: avanza un poco"));
-    else if (ev == 2) Consola.println(LADO_INTER < 0 ? F("[INTER] Gira a la IZQUIERDA (motor izquierdo apagado)")
+    else if (ev == 2) Consola.println(lado_inter < 0 ? F("[INTER] Gira a la IZQUIERDA (motor izquierdo apagado)")
                                                      : F("[INTER] Gira a la DERECHA (motor derecho apagado)"));
     else if (ev == 3) Consola.println(F("[INTER] S3 encontró la línea: sigue normal"));
     else              Consola.println(F("[INTER] Giro demasiado largo sin encontrar la línea: sigue normal"));
@@ -1022,6 +1042,9 @@ void loop() {
     Consola.print(F("/")); Consola.print(count_blue);
     if (color_sin_datos()) { Consola.print(F(" | SENSOR SIN DATOS: ")); Consola.print(causa_nombre(causa_color)); }
     Consola.print(F(" | reinicios: ")); Consola.print(n_reinicios_color);
+#if COLOR_POR_INTERRUPCION
+    Consola.print(F(" | INT: ")); Consola.print(n_int_color);
+#endif
     Consola.println();
 
     // Copia consistente del estado de salidas
@@ -1092,7 +1115,7 @@ void ISR_Linea() {
       terminar_interseccion(4);          // seguridad: no la encontró
     } else {
       // Gira apagando el motor del lado del giro y dejando el otro encendido
-      if (LADO_INTER < 0) set_motors(0, VEL_INTER_GIRO, "INTER_GIRA_IZQ");
+      if (lado_inter < 0) set_motors(0, VEL_INTER_GIRO, "INTER_GIRA_IZQ");
       else                set_motors(VEL_INTER_GIRO, 0, "INTER_GIRA_DER");
       return;
     }
@@ -1108,11 +1131,17 @@ void ISR_Linea() {
   if (ir & IR_S3_BIT) { t_ult_s3 = ahora_l; ext_desde_centro = false; }
   if (ir & (IR_EXT_IZQ | IR_EXT_DER)) ext_desde_centro = true;
 
+  // ¿Se puede detectar una bifurcación ahora? (armada y sin bloqueo; la unión siempre)
+  const bool es_union      = union_pendiente && ahora_l - t_fin_bif < T_UNION_MS;
+  const bool bloqueada     = t_bloqueo_bif != 0 && ahora_l - t_bloqueo_bif < T_BLOQUEO_BIF_MS;
+  const bool bif_detectable = bif_armada && (es_union || !bloqueada);
+
   // Mancha ancha: la cinta negra tapa como mucho 2 sensores vecinos. Si N_MANCHA o más
   // VECINOS ven "línea" a la vez (un solo grupo), es algo más ancho: se sigue recto.
   // Dos grupos separados (p. ej. 11011) no son mancha: son las dos ramas de una bifurcación.
+  // Con BIF_PRIORIDAD, dentro de una bifurcación manda la rama elegida, no la mancha.
   if (n_activos) t_sin_linea = 0;
-  if (n_activos >= N_MANCHA && n_ramas == 1) {
+  if (n_activos >= N_MANCHA && n_ramas == 1 && !(BIF_PRIORIDAD && est == EST_BIFURCACION)) {
     set_motors(vel_avance, vel_avance, "MANCHA_RECTO");
     return;
   }
@@ -1163,9 +1192,7 @@ void ISR_Linea() {
 
   // Bifurcación o unión (ver T_CONFIRMA_BIF_MS): dos ramas separadas durante T_CONFIRMA_BIF_MS
   if (est == EST_RUN) {
-    const bool es_union  = union_pendiente && ahora_l - t_fin_bif < T_UNION_MS;
-    const bool bloqueada = t_bloqueo_bif != 0 && ahora_l - t_bloqueo_bif < T_BLOQUEO_BIF_MS;
-    if (n_ramas >= 2 && bif_armada && (es_union || !bloqueada)) {
+    if (n_ramas >= 2 && bif_detectable) {
       if (t_dos_ramas == 0) t_dos_ramas = marca_tiempo(ahora_l);
       if (ahora_l - t_dos_ramas < T_CONFIRMA_BIF_MS) {
         set_motors(v, v, "BIF_CONFIRMA");   // recto mientras se confirma (no girar a una rama)
@@ -1227,6 +1254,25 @@ void ISR_Linea() {
       }
     }
   }
+
+#if BIF_PRIORIDAD
+  // Posible inicio de una Y (cinta ancha con S3): recto, sin que el PID gire hacia la rama
+  // que apareció primero, hasta que las ramas se separen (arriba se detecta) o pase
+  // T_BIF_POSIBLE_MS. pid_e y ultimo_lado se actualizan: si la línea se pierde (una esquina
+  // en vez de una Y), el seguimiento la busca hacia el lado correcto.
+  if (est == EST_RUN && bif_detectable && n_ramas == 1 && (ir & IR_S3_BIT) && n_activos >= 3) {
+    if (t_bif_posible == 0) t_bif_posible = marca_tiempo(ahora_l);
+    if (ahora_l - t_bif_posible < T_BIF_POSIBLE_MS) {
+      const int32_t e = error_linea(ir);
+      pid_e = e;
+      if (e != 0) ultimo_lado = (e > 0) ? +1 : -1;
+      set_motors(v, v, "BIF_POSIBLE");
+      return;
+    }
+  } else {
+    t_bif_posible = 0;
+  }
+#endif
 
   // Seguimiento normal con el PID (si está activo)
   if (pid_activo) {
@@ -1291,7 +1337,7 @@ void ISR_Interseccion() {
 void terminar_interseccion(uint8_t ev) {
   inter_fase = 0;
   inter_evento = ev;
-  ultimo_lado = LADO_INTER;              // si la pierde enseguida, la busca hacia ese lado
+  ultimo_lado = lado_inter;              // si la pierde enseguida, la busca hacia ese lado
   t_sin_linea = 0;
   bif_armada = false;                    // las líneas del cruce no son una bifurcación:
   t_una_rama = 0;                        // se rearma con una sola rama T_REARME_BIF_MS
@@ -1309,6 +1355,7 @@ void imprimir_config() {
   }
   Consola.print(F(" | bifurcación: "));
   if (cfg_bif) Consola.print(bif_nombre(cfg_bif)); else Consola.print(F("sin configurar"));
+  Consola.print(F(" | intersección: ")); Consola.print(lado_inter < 0 ? F("izquierda") : F("derecha"));
   Consola.print(F(" | nivel vel: ")); Consola.print(vel_nivel);
   Consola.print(F(" | PID: ")); Consola.println(pid_activo ? F("activo") : F("desactivado"));
 }
@@ -1596,18 +1643,17 @@ bool i2c_sw_leer(uint8_t dir, uint8_t cmd, uint8_t *buf, uint8_t n) {
 // software corre solo en loop). Solo se avisa a loop.
 void ISR_Color() {
   color_listo = true;
+  n_int_color++;
 }
 
 // ISR de TIM1, cada T_TICK_MS (base de tiempo):
-//  - COLOR_POR_INTERRUPCION 0: avisa a loop que toca consultar el sensor (sin I2C aquí)
+//  - avisa a loop que toca consultar el sensor (sin I2C aquí; con INT es el respaldo)
 //  - termina la velocidad rápida a los T_RAPIDO_MS
 //  - termina el puente si pasó T_PUENTE_MS sin que S3 vuelva a ver la línea
 //  - vuelve a revisar los 5 IR: si se perdió una interrupción de cambio de pin (un pulso
 //    muy corto cuando la línea cruza un sensor), la salida se corrige en <= 5 ms
 void ISR_Tick() {
-#if !COLOR_POR_INTERRUPCION
-  color_consultar = true;
-#endif
+  color_consultar = true;                // sondeo del color (con INT es el respaldo)
   pid_toca = true;                       // el PID se recalcula una vez por tick (5 ms)
   ISR_Linea();                           // RUN, BIFURCACION y el retroceso siguiendo la línea
   // Frenado o retrocediendo: el cruce armado no vence (se cruza al seguir avanzando)
@@ -1731,12 +1777,8 @@ void atender_sensor_color() {
     }
     if (!tcs_ok) return;
   }
-#if COLOR_POR_INTERRUPCION
-  bool consultar = (ahora - t_ult_consulta_color >= T_RESPALDO_COLOR_MS);  // respaldo si se pierde un flanco
-#else
   bool consultar = color_consultar;     // lo levanta ISR_Tick (TIM1) cada T_TICK_MS
   color_consultar = false;
-#endif
   bool hay_dato = false;
 
   if (color_listo) {                    // aviso del pin INT
@@ -2091,7 +2133,7 @@ void cal_imprimir_referencias() {
 }
 
 // ============================================================================
-// COMUNICACIÓN I2C CON LA RASPBERRY PI (protocolo.h v0x06)
+// COMUNICACIÓN I2C CON LA RASPBERRY PI (protocolo.h v0x07)
 // ============================================================================
 
 #if !MODO_SIN_PI
@@ -2152,11 +2194,12 @@ void ejecutar_comando(uint8_t seq, uint8_t cmd) {
       cfg_guardar();
     }
   }
-  else if (cmd_es_color(cmd) || cmd_es_bif(cmd)) { // colores y bifurcación: detenido o calibrando
+  else if (cmd_es_color(cmd) || cmd_es_bif(cmd) || cmd_es_inter(cmd)) {   // detenido o calibrando
     if (!detenido_o_calibrando()) r = RES_ERR_ESTADO;
     else {
-      if (cmd_es_color(cmd)) cfg_color = cmd;
-      else                   cfg_bif = cmd;
+      if (cmd_es_color(cmd))    cfg_color = cmd;
+      else if (cmd_es_bif(cmd)) cfg_bif = cmd;
+      else                      lado_inter = (cmd == CMD_INTER_DERECHA) ? +1 : -1;
       cfg_guardar();
     }
   }
@@ -2189,7 +2232,8 @@ void publicar_estado() {
                     | ((tcs_ok && !color_falla) ? 0 : BAN_SENSOR_COLOR_FALLA)
                     | (cal_restantes ? BAN_CAL_MIDIENDO : 0)
                     | (pid_activo ? BAN_PID_ACTIVO : 0)
-                    | ((pid_activo && pid_centrando && estado == EST_RUN) ? BAN_PID_CENTRANDO : 0));
+                    | ((pid_activo && pid_centrando && estado == EST_RUN) ? BAN_PID_CENTRANDO : 0)
+                    | (lado_inter > 0 ? BAN_INTER_DERECHA : 0));
   e.cfg_color     = cfg_color;
   e.cfg_bif       = cfg_bif;
   e.color         = (estado == EST_CALIBRACION) ? cal_color_paso(cal_paso) : color_actual;
@@ -2227,6 +2271,7 @@ void arrancar() {
   bif_es_union = false;
   union_pendiente = false;
   t_bloqueo_bif = 0;                              // cada recorrido empieza sin bloqueo
+  t_bif_posible = 0;
   estado = EST_RUN;
   ISR_Linea();
   interrupts();
@@ -2501,6 +2546,7 @@ bool cfg_guardar() {
   ok = ok && flash_escribir(DIR_CFG_MAGICO + 2, cfg_bif);
   ok = ok && flash_escribir(DIR_CFG_MAGICO + 3, vel_nivel);
   ok = ok && flash_escribir(DIR_CFG_MAGICO + 4, pid_activo ? 1 : 0);
+  ok = ok && flash_escribir(DIR_CFG_MAGICO + 5, lado_inter > 0 ? 1 : 0);
   ok = ok && flash_escribir(DIR_CFG_MAGICO, CFG_MAGICO);
   ok = ok && flash_escribir(DIR_PID_MAGICO + 1, pid_kp);
   ok = ok && flash_escribir(DIR_PID_MAGICO + 2, pid_ki);
@@ -2523,6 +2569,7 @@ bool cfg_cargar() {
   if (flash_leer(DIR_CFG_MAGICO + 2, &v) && v <= 0xFF && cmd_es_bif((uint8_t)v))       cfg_bif = (uint8_t)v;
   if (flash_leer(DIR_CFG_MAGICO + 3, &v) && v <= 0xFF && vel_nivel_valido((uint8_t)v)) vel_nivel = (uint8_t)v;
   if (flash_leer(DIR_CFG_MAGICO + 4, &v) && v <= 1) pid_activo = (v != 0);
+  if (flash_leer(DIR_CFG_MAGICO + 5, &v) && v <= 1) lado_inter = v ? +1 : -1;
   return true;
 }
 
