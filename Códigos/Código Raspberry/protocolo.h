@@ -4,7 +4,10 @@
  * Este MISMO archivo se usa en la Raspberry Pi y en el STM32. Si cambias un
  * codigo aqui, copia el archivo a los dos proyectos.
  *
- * Protocolo v0x06: reduccion de SPEC-I2C-01 v1.3 a lo que pide "Diseno Interfaz".
+ * Protocolo v0x07: reduccion de SPEC-I2C-01 v1.3 a lo que pide "Diseno Interfaz".
+ *   v0x07 agrega el lado de giro en las intersecciones (sensor aparte en PB9 del STM32):
+ *   comandos CMD_INTER_IZQUIERDA / CMD_INTER_DERECHA y la bandera BAN_INTER_DERECHA en la
+ *   trama de estado. Las tramas no cambian de largo (4 y 25 bytes).
  *   v0x06 agrega el control PID del seguidor de linea: comandos para subir/bajar
  *   Kp, Ki y Kd, volver a los valores de fabrica, guardarlos en la flash del STM32 y
  *   activar/desactivar el PID; la trama de estado lleva Kp, Ki y Kd (u16 cada uno) y
@@ -38,7 +41,7 @@
 /* --------------------------------------------------------------------------
  * Parametros generales
  * ------------------------------------------------------------------------*/
-#define PROTO_VERSION          0x06u   /* viaja en la trama de estado */
+#define PROTO_VERSION          0x07u   /* viaja en la trama de estado */
 #define I2C_DIR_STM32          0x42u   /* direccion de 7 bits del STM32 */
 
 #define T_HEARTBEAT_MS         100u    /* la Pi envia algo al menos cada 100 ms */
@@ -78,6 +81,13 @@
 #define CMD_BIF_DERECHA        0x42u   /* siempre derecha   */
 #define CMD_BIF_PRIMERO        CMD_BIF_SENSADO
 #define CMD_BIF_ULTIMO         CMD_BIF_DERECHA
+
+/* Lado de giro en las intersecciones (v0x07). Solo en IDLE o EST_CALIBRACION.
+ * El lado activo viaja en la bandera BAN_INTER_DERECHA (0 = izquierda).          */
+#define CMD_INTER_IZQUIERDA    0x44u   /* en la intersección gira a la izquierda */
+#define CMD_INTER_DERECHA      0x45u   /* en la intersección gira a la derecha   */
+#define CMD_INTER_PRIMERO      CMD_INTER_IZQUIERDA
+#define CMD_INTER_ULTIMO       CMD_INTER_DERECHA
 
 /* Calibracion del sensor de color (v0x03). Solo se aceptan en IDLE o EST_CALIBRACION. */
 #define CMD_CAL_MEDIR          0x50u   /* tomar la medicion del paso actual de la calibracion */
@@ -178,6 +188,7 @@
 #define BAN_CAL_MIDIENDO       0x08u  /* calibracion: tomando las muestras del paso actual */
 #define BAN_PID_ACTIVO         0x10u  /* sigue la linea con el PID                   */
 #define BAN_PID_CENTRANDO      0x20u  /* curva: girando en el lugar hasta centrar la linea */
+#define BAN_INTER_DERECHA      0x40u  /* intersecciones: gira a la derecha (0 = izquierda) */
 
 /* Colores */
 #define COLOR_NINGUNO          0x00u
@@ -285,6 +296,7 @@ static inline uint8_t cal_color_paso(uint8_t paso)
 
 static inline int cmd_es_color(uint8_t c) { return c >= CMD_COL_PRIMERO && c <= CMD_COL_ULTIMO; }
 static inline int cmd_es_bif(uint8_t c)   { return c >= CMD_BIF_PRIMERO && c <= CMD_BIF_ULTIMO; }
+static inline int cmd_es_inter(uint8_t c) { return c >= CMD_INTER_PRIMERO && c <= CMD_INTER_ULTIMO; }
 static inline int cmd_es_vel(uint8_t c)   { return c >= CMD_VEL_PRIMERO && c <= CMD_VEL_ULTIMO; }
 static inline int cmd_es_pid(uint8_t c)   { return c >= CMD_PID_PRIMERO && c <= CMD_PID_ULTIMO; }
 
@@ -411,6 +423,8 @@ static inline const char *cmd_nombre(uint8_t c)
     case CMD_BIF_SENSADO:     return "BIF_SENSADO";
     case CMD_BIF_IZQUIERDA:   return "BIF_IZQUIERDA";
     case CMD_BIF_DERECHA:     return "BIF_DERECHA";
+    case CMD_INTER_IZQUIERDA: return "INTER_IZQUIERDA";
+    case CMD_INTER_DERECHA:   return "INTER_DERECHA";
     case CMD_CAL_MEDIR:       return "CAL_MEDIR";
     case CMD_CAL_REINICIAR:   return "CAL_REINICIAR";
     case CMD_VEL_1:           return "VEL_1";
@@ -508,6 +522,15 @@ static inline const char *bif_nombre(uint8_t c)
     case CMD_BIF_IZQUIERDA: return "Solo izquierda";
     case CMD_BIF_DERECHA:   return "Solo derecha";
     default:                return "(sin configurar)";
+    }
+}
+
+static inline const char *inter_nombre(uint8_t c)
+{
+    switch (c) {
+    case CMD_INTER_IZQUIERDA: return "Girar a la izquierda";
+    case CMD_INTER_DERECHA:   return "Girar a la derecha";
+    default:                  return "(sin configurar)";
     }
 }
 
