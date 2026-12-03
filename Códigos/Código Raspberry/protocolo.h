@@ -240,6 +240,27 @@ static inline uint16_t crc16(const uint8_t *d, uint16_t n)
     return c;
 }
 
+/* u16 dentro de una trama, little-endian (byte bajo primero) */
+static inline void u16_poner(uint8_t *b, uint16_t v)
+{
+    b[0] = (uint8_t)(v & 0xFFu);
+    b[1] = (uint8_t)(v >> 8);
+}
+static inline uint16_t u16_leer(const uint8_t *b)
+{
+    return (uint16_t)(b[0] | (b[1] << 8));
+}
+
+/* CRC-16 de los primeros n bytes: se guarda en b[n], b[n+1] / se comprueba (1 = coincide) */
+static inline void crc_poner(uint8_t *b, uint16_t n)
+{
+    u16_poner(b + n, crc16(b, n));
+}
+static inline int crc_ok(const uint8_t *b, uint16_t n)
+{
+    return u16_leer(b + n) == crc16(b, n);
+}
+
 /* Normalizacion por iluminacion: cada canal se divide entre el canal clear.
  *   n = X * 1000 / C      (por mil de C)
  * Asi el resultado depende del COLOR de la superficie y no de cuanta luz
@@ -313,17 +334,13 @@ static inline void cmd_armar(uint8_t t[CMD_LEN], uint8_t seq, uint8_t cmd)
 {
     t[0] = seq;
     t[1] = cmd;
-    uint16_t c = crc16(t, 2);
-    t[2] = (uint8_t)(c & 0xFFu);
-    t[3] = (uint8_t)(c >> 8);
+    crc_poner(t, 2);
 }
 
 /* Valida una trama de comando recibida. Devuelve 1 si es valida. */
 static inline int cmd_leer(const uint8_t *t, uint32_t n, uint8_t *seq, uint8_t *cmd)
 {
-    if (n != CMD_LEN) return 0;
-    uint16_t c = crc16(t, 2);
-    if (t[2] != (uint8_t)(c & 0xFFu) || t[3] != (uint8_t)(c >> 8)) return 0;
+    if (n != CMD_LEN || !crc_ok(t, 2)) return 0;
     *seq = t[0];
     *cmd = t[1];
     return 1;
@@ -340,30 +357,21 @@ static inline void estado_codificar(const estado_t *e, uint8_t b[ST_LEN])
     b[ST_CFG_COLOR]     = e->cfg_color;
     b[ST_CFG_BIF]       = e->cfg_bif;
     b[ST_COLOR]         = e->color;
-    b[ST_CUENTA_R]      = (uint8_t)(e->cuenta_r & 0xFFu);
-    b[ST_CUENTA_R + 1]  = (uint8_t)(e->cuenta_r >> 8);
-    b[ST_CUENTA_G]      = (uint8_t)(e->cuenta_g & 0xFFu);
-    b[ST_CUENTA_G + 1]  = (uint8_t)(e->cuenta_g >> 8);
-    b[ST_CUENTA_B]      = (uint8_t)(e->cuenta_b & 0xFFu);
-    b[ST_CUENTA_B + 1]  = (uint8_t)(e->cuenta_b >> 8);
+    u16_poner(b + ST_CUENTA_R, e->cuenta_r);
+    u16_poner(b + ST_CUENTA_G, e->cuenta_g);
+    u16_poner(b + ST_CUENTA_B, e->cuenta_b);
     b[ST_IR]            = (uint8_t)(e->ir & 0x1Fu);
     b[ST_VEL]           = e->vel_nivel;
-    b[ST_KP]            = (uint8_t)(e->kp & 0xFFu);
-    b[ST_KP + 1]        = (uint8_t)(e->kp >> 8);
-    b[ST_KI]            = (uint8_t)(e->ki & 0xFFu);
-    b[ST_KI + 1]        = (uint8_t)(e->ki >> 8);
-    b[ST_KD]            = (uint8_t)(e->kd & 0xFFu);
-    b[ST_KD + 1]        = (uint8_t)(e->kd >> 8);
-    uint16_t c = crc16(b, ST_CRC);
-    b[ST_CRC]     = (uint8_t)(c & 0xFFu);
-    b[ST_CRC + 1] = (uint8_t)(c >> 8);
+    u16_poner(b + ST_KP, e->kp);
+    u16_poner(b + ST_KI, e->ki);
+    u16_poner(b + ST_KD, e->kd);
+    crc_poner(b, ST_CRC);
 }
 
 /* Devuelve DEC_OK, DEC_ERR_CRC o DEC_ERR_VERSION */
 static inline int estado_decodificar(const uint8_t b[ST_LEN], estado_t *e)
 {
-    uint16_t c = crc16(b, ST_CRC);
-    if (b[ST_CRC] != (uint8_t)(c & 0xFFu) || b[ST_CRC + 1] != (uint8_t)(c >> 8))
+    if (!crc_ok(b, ST_CRC))
         return DEC_ERR_CRC;
     if (b[ST_VERSION] != PROTO_VERSION)
         return DEC_ERR_VERSION;
@@ -376,14 +384,14 @@ static inline int estado_decodificar(const uint8_t b[ST_LEN], estado_t *e)
     e->cfg_color     = b[ST_CFG_COLOR];
     e->cfg_bif       = b[ST_CFG_BIF];
     e->color         = b[ST_COLOR];
-    e->cuenta_r      = (uint16_t)(b[ST_CUENTA_R] | (b[ST_CUENTA_R + 1] << 8));
-    e->cuenta_g      = (uint16_t)(b[ST_CUENTA_G] | (b[ST_CUENTA_G + 1] << 8));
-    e->cuenta_b      = (uint16_t)(b[ST_CUENTA_B] | (b[ST_CUENTA_B + 1] << 8));
+    e->cuenta_r      = u16_leer(b + ST_CUENTA_R);
+    e->cuenta_g      = u16_leer(b + ST_CUENTA_G);
+    e->cuenta_b      = u16_leer(b + ST_CUENTA_B);
     e->ir            = (uint8_t)(b[ST_IR] & 0x1Fu);
     e->vel_nivel     = b[ST_VEL];
-    e->kp            = (uint16_t)(b[ST_KP] | (b[ST_KP + 1] << 8));
-    e->ki            = (uint16_t)(b[ST_KI] | (b[ST_KI + 1] << 8));
-    e->kd            = (uint16_t)(b[ST_KD] | (b[ST_KD + 1] << 8));
+    e->kp            = u16_leer(b + ST_KP);
+    e->ki            = u16_leer(b + ST_KI);
+    e->kd            = u16_leer(b + ST_KD);
     return DEC_OK;
 }
 
