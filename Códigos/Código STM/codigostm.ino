@@ -488,7 +488,7 @@ unsigned long t_led_color = 0;                   // momento en que se contó el 
 // MODO_SIN_PI 0 también la interfaz de la Pi (CMD_CAL_MEDIR, CMD_CAL_REINICIAR).
 // Después, cada medición se clasifica como el color de referencia más parecido.
 const uint8_t  N_MUESTRAS_CAL     = 8;    // ~200 ms con 24 ms de integración
-const uint8_t  N_CONFIRMA         = 2;    // mediciones seguidas iguales para aceptar un color
+const uint8_t  N_CONFIRMA         = 3;    // mediciones seguidas iguales para aceptar un color
 const uint16_t MARGEN_AMBIGUO_PCT = 150;  // la 2ª referencia debe estar >= 1.5 veces más lejos
 const uint16_t N_MAX              = 2000; // tope de los valores normalizados (por mil de C)
 const uint16_t BRILLO_MAX         = 4000; // tope del brillo relativo al blanco (por mil)
