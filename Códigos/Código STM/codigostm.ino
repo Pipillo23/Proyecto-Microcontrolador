@@ -78,7 +78,7 @@ inline int leer_s1() {
 const int IR_INTER = PB9;
 const int INTER_ACTIVO = HIGH;             // nivel del sensor cuando ve la marca (LOW si es activo en bajo)
 const int8_t LADO_INTER = -1;              // -1 = izquierda, +1 = derecha
-const unsigned long T_INTER_AVANCE_MS   = 150;    // "un poco" hacia adelante
+const unsigned long T_INTER_AVANCE_MS   = 200;    // "un poco" hacia adelante
 const unsigned long T_INTER_MAX_GIRO_MS = 3000;   // seguridad: giro máximo
 volatile uint8_t       inter_fase    = 0;   // 0 nada, 1 avanzando, 2 girando
 volatile unsigned long t_inter       = 0;   // inicio de la fase actual
@@ -96,7 +96,7 @@ const uint8_t  PCT_GIRO = 80;
 // Sensores IR que tienen que ver "línea" a la vez para tomarlo como mancha ancha y no como la cinta
 const uint8_t  N_MANCHA = 4;
 const unsigned long T_RAPIDO_MS = 1000;       // cuánto dura la velocidad rápida (1.5 x, ver vel_rapida())
-const uint16_t VEL_REVERSA = 14000;   // antes 14000 (x2.4)
+const uint16_t VEL_REVERSA = 16000;   // antes 14000 (x2.4)
 const uint16_t VEL_INTER_GIRO = VEL_BASE;   // motor que sigue encendido al girar en una intersección
 
 // --- Utilidades de números y tiempo (las usan varias partes del programa) ---
