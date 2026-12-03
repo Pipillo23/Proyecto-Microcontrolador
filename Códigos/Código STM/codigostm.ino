@@ -80,7 +80,7 @@ const int INTER_ACTIVO = LOW;             // nivel del sensor cuando ve la marca
 const int8_t LADO_INTER = -1;              // al encender: -1 = izquierda, +1 = derecha
                                            // (después lo elige la Pi: CMD_INTER_IZQUIERDA/DERECHA)
 volatile int8_t lado_inter = LADO_INTER;   // lado de giro en uso (lo cambia la interfaz)
-const unsigned long T_INTER_AVANCE_MS   = 200;    // "un poco" hacia adelante
+const unsigned long T_INTER_AVANCE_MS   = 150;    // "un poco" hacia adelante
 const unsigned long T_INTER_MAX_GIRO_MS = 3000;   // seguridad: giro máximo
 volatile uint8_t       inter_fase    = 0;   // 0 nada, 1 avanzando, 2 girando
 volatile unsigned long t_inter       = 0;   // inicio de la fase actual
@@ -1937,7 +1937,7 @@ void segmento_nuevo(uint8_t c) {
 
   // Un color por vuelta: si este color ya se hizo y faltan otros, no se ejecuta
   const uint8_t bit = (uint8_t)(1u << (c - COLOR_ROJO));     // ROJO=1, VERDE=2, AZUL=3
-  const bool repetido = (colores_vuelta & bit) != 0;
+  const bool repetido = false;                    // sin "un color por vuelta": cada segmento cuenta y acciona
   if (repetido && !CONTAR_REPETIDOS) {
     aviso_segmento(c); Consola.println(F(" ignorado: ya se hizo en esta vuelta (faltan otros colores)"));
     return;
