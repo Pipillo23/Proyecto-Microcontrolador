@@ -49,6 +49,11 @@
  *   BAN_PID_CENTRANDO (girando en el lugar en una curva). Si el STM32 se reinicia,
  *   vuelve a los valores guardados en su flash. El STM32 debe tener protocolo v0x06.
  *
+ * Interseccion (protocolo v0x07): SETTINGS > Lado de giro en intersecciones. Elige si en
+ *   una interseccion (sensor aparte en PB9 del STM32) el carro gira a la izquierda o a la
+ *   derecha (CMD_INTER_IZQUIERDA / CMD_INTER_DERECHA). El lado activo viaja en la bandera
+ *   BAN_INTER_DERECHA y se guarda en carro_config.txt como el resto.
+ *
  * Configuracion (enunciado): con el carro en marcha (desde START hasta STOP) no se
  *   puede cambiar ninguna configuracion: el menu SETTINGS no se abre, las teclas + y -
  *   no cambian la velocidad y se muestra un mensaje de error. El STM32 tambien rechaza
@@ -133,7 +138,14 @@ struct ConfigCarro {
     uint8_t  vel   = 0;          /* 1..VEL_NIVELES */
     bool     pidActivo = true;
     uint16_t kp = 0, ki = 0, kd = 0;   /* mismas escalas que protocolo.h */
+    uint8_t  inter = CMD_INTER_IZQUIERDA;   /* CMD_INTER_* (opcional en el archivo) */
 };
+
+/* Lado de la interseccion que tiene el STM32 segun la trama de estado */
+uint8_t interDeEstado(const estado_t& e)
+{
+    return (e.banderas & BAN_INTER_DERECHA) ? CMD_INTER_DERECHA : CMD_INTER_IZQUIERDA;
+}
 
 /* Valor de PID valido: dentro de 0..max y multiplo del paso (si no, la restauracion con
  * pasos +/- nunca llegaria exacto). Se redondea al paso mas cercano. */
@@ -153,7 +165,8 @@ bool byteValido(long v, int (*valido)(uint8_t))
 }
 
 /* Lee el archivo "clave = valor". Tiene que traer los 7 datos y todos validos; si no,
- * devuelve false (y la Pi toma la configuracion del STM32 y reescribe el archivo). */
+ * devuelve false (y la Pi toma la configuracion del STM32 y reescribe el archivo).
+ * "interseccion" es opcional (archivos de antes de v0x07): si falta, queda izquierda. */
 bool cargarConfig(const std::string& ruta, ConfigCarro& c)
 {
     FILE* f = std::fopen(ruta.c_str(), "r");
@@ -181,6 +194,8 @@ bool cargarConfig(const std::string& ruta, ConfigCarro& c)
             n.ki = pidAjustar(v, PID_PASO_KI, PID_MAX_KI); leidos |= 32u;
         } else if (k == "kd") {
             n.kd = pidAjustar(v, PID_PASO_KD, PID_MAX_KD); leidos |= 64u;
+        } else if (k == "interseccion" && byteValido(v, cmd_es_inter)) {
+            n.inter = static_cast<uint8_t>(v);
         }
     }
     std::fclose(f);
@@ -206,6 +221,7 @@ bool guardarConfig(const std::string& ruta, const ConfigCarro& c)
     std::fprintf(f, "kp          = %u\n", static_cast<unsigned>(c.kp));
     std::fprintf(f, "ki          = %u\n", static_cast<unsigned>(c.ki));
     std::fprintf(f, "kd          = %u\n", static_cast<unsigned>(c.kd));
+    std::fprintf(f, "interseccion = 0x%02X  # %s\n", c.inter, cmd_nombre(c.inter));
     bool ok = std::fflush(f) == 0 && ::fsync(::fileno(f)) == 0;
     ok = (std::fclose(f) == 0) && ok;
     if (!ok || std::rename(tmp.c_str(), ruta.c_str()) != 0) {
@@ -564,6 +580,7 @@ uint8_t Enlace::comandoSync() const
 
     if (cmd_es_color(cfg_.color) && st_.cfg_color != cfg_.color) return cfg_.color;
     if (cmd_es_bif(cfg_.bif) && st_.cfg_bif != cfg_.bif)       return cfg_.bif;
+    if (cmd_es_inter(cfg_.inter) && interDeEstado(st_) != cfg_.inter) return cfg_.inter;
     if (vel_nivel_valido(cfg_.vel) && st_.vel_nivel != cfg_.vel) return vel_cmd(cfg_.vel);
 
     const bool activo = (st_.banderas & BAN_PID_ACTIVO) != 0;
@@ -645,10 +662,11 @@ void Enlace::comandoConfirmado(uint8_t res)
         }
     } else if (c == CMD_STOP) {
         msg_.poner(false, "STOP confirmado: carro detenido.");
-    } else if (cmd_es_color(c) || cmd_es_bif(c)) {
+    } else if (cmd_es_color(c) || cmd_es_bif(c) || cmd_es_inter(c)) {
         if (res == RES_OK) {
-            if (cmd_es_color(c)) cfg_.color = c;
-            else                 cfg_.bif = c;
+            if (cmd_es_color(c))    cfg_.color = c;
+            else if (cmd_es_bif(c)) cfg_.bif = c;
+            else                    cfg_.inter = c;
             msg_.poner(false, "Configuracion aplicada y guardada en la Raspberry: %s (0x%02X).",
                        cmd_nombre(c), c);
             guardarCfg();
@@ -750,6 +768,7 @@ void Enlace::procesarEstado(const estado_t& e, uint64_t now)
              * Colores y bifurcacion sin configurar en el STM32: quedan los de fabrica. */
             if (cmd_es_color(e.cfg_color))     cfg_.color = e.cfg_color;
             if (cmd_es_bif(e.cfg_bif))         cfg_.bif = e.cfg_bif;
+            cfg_.inter = interDeEstado(e);
             if (vel_nivel_valido(e.vel_nivel)) cfg_.vel = e.vel_nivel;
             cfg_.pidActivo = (e.banderas & BAN_PID_ACTIVO) != 0;
             cfg_.kp = pidAjustar(e.kp, PID_PASO_KP, PID_MAX_KP);
@@ -1129,7 +1148,7 @@ public:
     bool quiereSalir() const { return salir_; }
 
 private:
-    enum class Pantalla { Principal, Settings, Bifurcacion, ColRojo, ColVerde, ColConfirmar,
+    enum class Pantalla { Principal, Settings, Bifurcacion, Interseccion, ColRojo, ColVerde, ColConfirmar,
                           Calibracion, Velocidad, Pid };
 
     void dibujarCalibracion(const estado_t& e, const char* avisoCfg);
@@ -1176,8 +1195,9 @@ int Interfaz::nOpciones() const
 {
     switch (pantalla_) {
     case Pantalla::Principal:    return 3;
-    case Pantalla::Settings:     return 5;
+    case Pantalla::Settings:     return 6;
     case Pantalla::Bifurcacion:  return 3;
+    case Pantalla::Interseccion: return 2;
     case Pantalla::ColRojo:      return 3;
     case Pantalla::ColVerde:     return 2;
     case Pantalla::ColConfirmar: return 2;
@@ -1234,6 +1254,7 @@ void Interfaz::manejarTecla(Tecla k)
         case Pantalla::Velocidad:    irA(Pantalla::Settings, 3); break;
         case Pantalla::Pid:          irA(Pantalla::Settings, 4); break;
         case Pantalla::Bifurcacion:  irA(Pantalla::Settings, 0); break;
+        case Pantalla::Interseccion: irA(Pantalla::Settings, 5); break;
         case Pantalla::ColRojo:      irA(Pantalla::Settings, 1); break;
         case Pantalla::ColVerde:     irA(Pantalla::ColRojo, accRojo_ - 1); break;
         case Pantalla::ColConfirmar: irA(Pantalla::ColVerde, 0); break;
@@ -1256,6 +1277,8 @@ void Interfaz::manejarTecla(Tecla k)
             else if (sel_ == 1) irA(Pantalla::ColRojo, 0);
             else if (sel_ == 2) irA(Pantalla::Calibracion, 0);
             else if (sel_ == 4) irA(Pantalla::Pid, 0);
+            else if (sel_ == 5)
+                irA(Pantalla::Interseccion, interDeEstado(enlace_.estado()) == CMD_INTER_DERECHA ? 1 : 0);
             else {
                 const uint8_t n = enlace_.estado().vel_nivel;
                 irA(Pantalla::Velocidad, vel_nivel_valido(n) ? n - 1 : VEL_NIVEL_DEFECTO - 1);
@@ -1282,6 +1305,9 @@ void Interfaz::manejarTecla(Tecla k)
             break;
         case Pantalla::Bifurcacion:
             enlace_.pedirConfig(static_cast<uint8_t>(CMD_BIF_PRIMERO + sel_));
+            break;
+        case Pantalla::Interseccion:
+            enlace_.pedirConfig(static_cast<uint8_t>(CMD_INTER_PRIMERO + sel_));
             break;
         case Pantalla::ColRojo:
             accRojo_ = static_cast<uint8_t>(ACC_FRENAR + sel_);
@@ -1381,6 +1407,7 @@ void Interfaz::dibujar(uint64_t now)
             p("Colores      : (sin configurar)" FIN);
         if (e.cfg_bif) p("Bifurcacion  : [0x%02X] %s" FIN, e.cfg_bif, bif_nombre(e.cfg_bif));
         else           p("Bifurcacion  : (sin configurar)" FIN);
+        p("Interseccion : [0x%02X] %s" FIN, interDeEstado(e), inter_nombre(interDeEstado(e)));
         p("Config Pi    : %s%s" NORM_T FIN, enlace_.rutaConfig().c_str(),
           enlace_.restauracionPausada() ? ROJO_T "   [no se pudo aplicar al STM32]"
           : enlace_.aplicandoConfig()   ? AMAR_T "   [aplicando al STM32...]"
@@ -1406,6 +1433,7 @@ void Interfaz::dibujar(uint64_t now)
                e.estado == EST_CALIBRACION ? AMAR_T "   (en curso)" NORM_T : nullptr);
         opcion(3, "Ajustar velocidad");
         opcion(4, "Ajustar PID", (e.banderas & BAN_PID_ACTIVO) ? nullptr : AMAR_T "   (PID desactivado)" NORM_T);
+        opcion(5, "Lado de giro en intersecciones");
         break;
     case Pantalla::Velocidad:
         p(NEGR_T "SETTINGS > Ajustar velocidad" NORM_T "   (solo con el carro detenido)" FIN);
@@ -1432,6 +1460,15 @@ void Interfaz::dibujar(uint64_t now)
             char t[96];
             std::snprintf(t, sizeof t, "%-46s [0x%02X]", bif_nombre(c), c);
             opcion(i, t, e.cfg_bif == c ? ACTIVA_T : nullptr);
+        }
+        break;
+    case Pantalla::Interseccion:
+        p(NEGR_T "SETTINGS > Lado de giro en intersecciones" NORM_T "%s" FIN, avisoCfg);
+        for (int i = 0; i < 2; i++) {
+            uint8_t c = static_cast<uint8_t>(CMD_INTER_PRIMERO + i);
+            char t[96];
+            std::snprintf(t, sizeof t, "%-46s [0x%02X]", inter_nombre(c), c);
+            opcion(i, t, interDeEstado(e) == c ? ACTIVA_T : nullptr);
         }
         break;
     case Pantalla::ColRojo:
