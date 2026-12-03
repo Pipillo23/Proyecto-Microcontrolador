@@ -146,6 +146,12 @@ uint16_t pidAjustar(long v, unsigned paso, unsigned max)
     return static_cast<uint16_t>(r);
 }
 
+/* v cabe en un byte y pasa la validacion de protocolo.h (cmd_es_color, cmd_es_bif, ...) */
+bool byteValido(long v, int (*valido)(uint8_t))
+{
+    return v >= 0 && v <= 0xFF && valido(static_cast<uint8_t>(v));
+}
+
 /* Lee el archivo "clave = valor". Tiene que traer los 7 datos y todos validos; si no,
  * devuelve false (y la Pi toma la configuracion del STM32 y reescribe el archivo). */
 bool cargarConfig(const std::string& ruta, ConfigCarro& c)
@@ -161,11 +167,11 @@ bool cargarConfig(const std::string& ruta, ConfigCarro& c)
         if (linea[0] == '#') continue;
         if (std::sscanf(linea, " %31[^= \t] = %li", clave, &v) != 2) continue;
         const std::string k = clave;
-        if (k == "colores" && v >= 0 && v <= 0xFF && cmd_es_color(static_cast<uint8_t>(v))) {
+        if (k == "colores" && byteValido(v, cmd_es_color)) {
             n.color = static_cast<uint8_t>(v); leidos |= 1u;
-        } else if (k == "bifurcacion" && v >= 0 && v <= 0xFF && cmd_es_bif(static_cast<uint8_t>(v))) {
+        } else if (k == "bifurcacion" && byteValido(v, cmd_es_bif)) {
             n.bif = static_cast<uint8_t>(v); leidos |= 2u;
-        } else if (k == "velocidad" && v >= 0 && v <= 0xFF && vel_nivel_valido(static_cast<uint8_t>(v))) {
+        } else if (k == "velocidad" && byteValido(v, vel_nivel_valido)) {
             n.vel = static_cast<uint8_t>(v); leidos |= 4u;
         } else if (k == "pid_activo" && (v == 0 || v == 1)) {
             n.pidActivo = (v == 1); leidos |= 8u;
@@ -426,6 +432,8 @@ private:
         tUltErr_ = now;
         ultCausa_ = causa;
     }
+    bool puedeConfigurar(const char* queNoSeHizo, bool exigirIdle);
+    void avisarRechazo(uint8_t res, const char* que, const char* nota);
     void enviarPendiente(uint64_t now);
     void iniciarEnvio(uint8_t cmd, uint64_t now);
     void comandoConfirmado(uint8_t res);
@@ -561,16 +569,14 @@ uint8_t Enlace::comandoSync() const
     const bool activo = (st_.banderas & BAN_PID_ACTIVO) != 0;
     if (activo != cfg_.pidActivo) return cfg_.pidActivo ? CMD_PID_ACTIVAR : CMD_PID_DESACTIVAR;
 
-    /* Kp, Ki y Kd: el protocolo solo tiene +/- un paso; solo si falta al menos un paso */
-    const int dkp = static_cast<int>(cfg_.kp) - static_cast<int>(st_.kp);
-    const int dki = static_cast<int>(cfg_.ki) - static_cast<int>(st_.ki);
-    const int dkd = static_cast<int>(cfg_.kd) - static_cast<int>(st_.kd);
-    if (dkp >=  static_cast<int>(PID_PASO_KP)) return CMD_PID_KP_MAS;
-    if (dkp <= -static_cast<int>(PID_PASO_KP)) return CMD_PID_KP_MENOS;
-    if (dki >=  static_cast<int>(PID_PASO_KI)) return CMD_PID_KI_MAS;
-    if (dki <= -static_cast<int>(PID_PASO_KI)) return CMD_PID_KI_MENOS;
-    if (dkd >=  static_cast<int>(PID_PASO_KD)) return CMD_PID_KD_MAS;
-    if (dkd <= -static_cast<int>(PID_PASO_KD)) return CMD_PID_KD_MENOS;
+    /* Kp, Ki y Kd: el protocolo solo tiene +/- un paso; solo si falta al menos un paso.
+     * Los comandos van de a pares: KP_MAS, KP_MENOS, KI_MAS, KI_MENOS, KD_MAS, KD_MENOS */
+    const int dif[3]  = { cfg_.kp - st_.kp, cfg_.ki - st_.ki, cfg_.kd - st_.kd };
+    const int paso[3] = { PID_PASO_KP, PID_PASO_KI, PID_PASO_KD };
+    for (int i = 0; i < 3; i++) {
+        if (dif[i] >=  paso[i]) return static_cast<uint8_t>(CMD_PID_KP_MAS + 2 * i);
+        if (dif[i] <= -paso[i]) return static_cast<uint8_t>(CMD_PID_KP_MENOS + 2 * i);
+    }
     return 0;
 }
 
@@ -646,10 +652,8 @@ void Enlace::comandoConfirmado(uint8_t res)
             msg_.poner(false, "Configuracion aplicada y guardada en la Raspberry: %s (0x%02X).",
                        cmd_nombre(c), c);
             guardarCfg();
-        } else if (res == RES_ERR_ESTADO) {
-            msg_.poner(true, "%s", MSG_ERR_MOVIMIENTO);
         } else {
-            msg_.poner(true, "ERROR: configuracion rechazada (%s).", resultado_nombre(res));
+            avisarRechazo(res, "configuracion rechazada", "");
         }
     } else if (cmd_es_vel(c)) {
         const uint8_t n = vel_nivel_de_cmd(c);
@@ -661,11 +665,7 @@ void Enlace::comandoConfirmado(uint8_t res)
             guardarCfg();
         } else {
             velDeseada_ = cfg_.vel;              /* volver al nivel guardado */
-            if (res == RES_ERR_ESTADO)
-                msg_.poner(true, "%s", MSG_ERR_MOVIMIENTO);
-            else
-                msg_.poner(true, "ERROR: velocidad rechazada (%s). El firmware del STM32 debe ser v0x05 o mas nuevo.",
-                           resultado_nombre(res));
+            avisarRechazo(res, "velocidad rechazada", " El firmware del STM32 debe ser v0x05 o mas nuevo.");
         }
     } else if (cmd_es_pid(c)) {
         if (res == RES_OK) {
@@ -681,11 +681,8 @@ void Enlace::comandoConfirmado(uint8_t res)
             else
                 msg_.poner(false, "PID: %s aplicado y guardado en la Raspberry.", cmd_nombre(c));
             guardarCfg();
-        } else if (res == RES_ERR_ESTADO) {
-            msg_.poner(true, "%s", MSG_ERR_MOVIMIENTO);
         } else {
-            msg_.poner(true, "ERROR: PID rechazado (%s). El firmware del STM32 debe ser v0x06.",
-                       resultado_nombre(res));
+            avisarRechazo(res, "PID rechazado", " El firmware del STM32 debe ser v0x06.");
         }
     } else if (c == CMD_CAL_REINICIAR) {
         if (res == RES_OK)
@@ -700,6 +697,13 @@ void Enlace::comandoConfirmado(uint8_t res)
             msg_.poner(true, "ERROR: el STM32 no tomo la medicion (no esta calibrando, ya estaba "
                              "midiendo o el sensor de color no responde).");
     }
+}
+
+/* Configuracion rechazada por el STM32: en movimiento, el aviso de siempre; si no, la causa */
+void Enlace::avisarRechazo(uint8_t res, const char* que, const char* nota)
+{
+    if (res == RES_ERR_ESTADO) msg_.poner(true, "%s", MSG_ERR_MOVIMIENTO);
+    else                       msg_.poner(true, "ERROR: %s (%s).%s", que, resultado_nombre(res), nota);
 }
 
 void Enlace::comandoSinConfirmar()
@@ -862,20 +866,34 @@ void Enlace::pedirStop()
     msg_.poner(false, "Enviando STOP...");
 }
 
-void Enlace::pedirConfig(uint8_t cmd)
+/* Revisa si ahora se puede mandar configuracion al STM32; si no, avisa y devuelve false
+ * (no se envia nada).
+ *   queNoSeHizo: final del aviso sin conexion ("no se cambio la velocidad", ...)
+ *   exigirIdle:  ademas rechaza los estados detenidos que no son IDLE ni calibracion
+ *                (FALLA_COM): colores, bifurcacion y calibracion los necesitan */
+bool Enlace::puedeConfigurar(const char* queNoSeHizo, bool exigirIdle)
 {
-    const uint64_t now = reloj::ahoraMs();
-    if (nivel(now) == 0) {
-        msg_.poner(true, "ERROR: sin comunicacion con el STM32; no se envio la configuracion.");
-    } else if (estado_en_movimiento(st_.estado) || (startBloqueado_ && st_.estado == EST_IDLE)) {
-        msg_.poner(true, "%s", MSG_ERR_MOVIMIENTO);      /* no se envia nada al STM32 */
-    } else if (st_.estado != EST_IDLE && st_.estado != EST_CALIBRACION) {
+    if (nivel(reloj::ahoraMs()) == 0) {
+        msg_.poner(true, "ERROR: sin comunicacion con el STM32; %s.", queNoSeHizo);
+        return false;
+    }
+    if (enMarcha()) {
+        msg_.poner(true, "%s", MSG_ERR_MOVIMIENTO);
+        return false;
+    }
+    if (exigirIdle && st_.estado != EST_IDLE && st_.estado != EST_CALIBRACION) {
         msg_.poner(true, "ERROR: el carro esta en %s. Presione STOP para volver a IDLE.",
                    estado_nombre(st_.estado));
-    } else {
-        encolar(cmd);
-        msg_.poner(false, "Enviando configuracion %s (0x%02X)...", cmd_nombre(cmd), cmd);
+        return false;
     }
+    return true;
+}
+
+void Enlace::pedirConfig(uint8_t cmd)
+{
+    if (!puedeConfigurar("no se envio la configuracion", true)) return;
+    encolar(cmd);
+    msg_.poner(false, "Enviando configuracion %s (0x%02X)...", cmd_nombre(cmd), cmd);
 }
 
 void Enlace::pedirCalibracion(uint8_t cmd)
@@ -883,13 +901,8 @@ void Enlace::pedirCalibracion(uint8_t cmd)
     const uint64_t now = reloj::ahoraMs();
     const bool calibrando = st_.estado == EST_CALIBRACION;
 
-    if (nivel(now) == 0) {
-        msg_.poner(true, "ERROR: sin comunicacion con el STM32; no se puede calibrar.");
-    } else if (estado_en_movimiento(st_.estado) || (startBloqueado_ && st_.estado == EST_IDLE)) {
-        msg_.poner(true, "%s", MSG_ERR_MOVIMIENTO);      /* no se envia nada al STM32 */
-    } else if (!calibrando && st_.estado != EST_IDLE) {
-        msg_.poner(true, "ERROR: el carro esta en %s. Presione STOP para volver a IDLE.",
-                   estado_nombre(st_.estado));
+    if (!puedeConfigurar("no se puede calibrar", true)) {
+        /* ya avisado */
     } else if (st_.banderas & BAN_SENSOR_COLOR_FALLA) {
         msg_.poner(true, "ERROR: el sensor de color no responde; revise sus conexiones antes de calibrar.");
     } else if (cmd == CMD_CAL_MEDIR && !calibrando) {
@@ -913,16 +926,8 @@ void Enlace::pedirCalibracion(uint8_t cmd)
 
 void Enlace::pedirVelocidad(uint8_t niv)
 {
-    const uint64_t now = reloj::ahoraMs();
     if (!vel_nivel_valido(niv)) return;
-    if (nivel(now) == 0) {
-        msg_.poner(true, "ERROR: sin comunicacion con el STM32; no se cambio la velocidad.");
-        return;
-    }
-    if (enMarcha()) {
-        msg_.poner(true, "%s", MSG_ERR_MOVIMIENTO);      /* no se envia nada al STM32 */
-        return;
-    }
+    if (!puedeConfigurar("no se cambio la velocidad", false)) return;
     /* Solo el ultimo nivel pedido importa: se descartan los que esperan en la cola */
     for (uint8_t c = CMD_VEL_PRIMERO; c <= CMD_VEL_ULTIMO; c++) quitarDeCola(c);
     velDeseada_ = niv;
@@ -956,16 +961,8 @@ void Enlace::cambiarVelocidad(int delta)
 
 void Enlace::pedirPid(uint8_t cmd)
 {
-    const uint64_t now = reloj::ahoraMs();
     if (!cmd_es_pid(cmd)) return;
-    if (nivel(now) == 0) {
-        msg_.poner(true, "ERROR: sin comunicacion con el STM32; no se cambio el PID.");
-        return;
-    }
-    if (enMarcha()) {
-        msg_.poner(true, "%s", MSG_ERR_MOVIMIENTO);      /* no se envia nada al STM32 */
-        return;
-    }
+    if (!puedeConfigurar("no se cambio el PID", false)) return;
     /* Los +/- se pueden repetir (cada uno es un paso): no se descartan los repetidos */
     if (cola_.size() >= COLA_MAX) {
         msg_.poner(true, "Espere: hay varios comandos en camino al STM32.");
@@ -1112,6 +1109,16 @@ std::string pidValor(uint16_t v, unsigned escala)
     else                 std::snprintf(t, sizeof t, "%u.%02u", v / 100u, v % 100u);
     return t;
 }
+
+/* "Kp 8.00  Ki 0.004  Kd 4.00" */
+std::string pidTextos(const estado_t& e)
+{
+    return "Kp " + pidValor(e.kp, PID_ESCALA_KP) + "  Ki " + pidValor(e.ki, PID_ESCALA_KI) +
+           "  Kd " + pidValor(e.kd, PID_ESCALA_KD);
+}
+
+/* Marca de la opcion activa en las listas de SETTINGS */
+#define ACTIVA_T VERDE_T "  <- activa" NORM_T
 class Interfaz {
 public:
     Interfaz(Enlace& enlace, Mensajes& msg) : enlace_(enlace), msg_(msg) {}
@@ -1361,14 +1368,10 @@ void Interfaz::dibujar(uint64_t now)
         else
             p("Velocidad    : " AMAR_T "? (nivel %u invalido)" NORM_T FIN, static_cast<unsigned>(e.vel_nivel));
         if (e.banderas & BAN_PID_ACTIVO)
-            p("Seguidor     : " VERDE_T "PID" NORM_T "  Kp %s  Ki %s  Kd %s%s" FIN,
-              pidValor(e.kp, PID_ESCALA_KP).c_str(), pidValor(e.ki, PID_ESCALA_KI).c_str(),
-              pidValor(e.kd, PID_ESCALA_KD).c_str(),
+            p("Seguidor     : " VERDE_T "PID" NORM_T "  %s%s" FIN, pidTextos(e).c_str(),
               (e.banderas & BAN_PID_CENTRANDO) ? AMAR_T "   [curva: centrando]" NORM_T : "");
         else
-            p("Seguidor     : correcciones simples (PID desactivado)  Kp %s  Ki %s  Kd %s" FIN,
-              pidValor(e.kp, PID_ESCALA_KP).c_str(), pidValor(e.ki, PID_ESCALA_KI).c_str(),
-              pidValor(e.kd, PID_ESCALA_KD).c_str());
+            p("Seguidor     : correcciones simples (PID desactivado)  %s" FIN, pidTextos(e).c_str());
         if (e.cfg_color)
             p("Colores      : [0x%02X] Rojo=%s, Verde=%s, Azul=%s" FIN, e.cfg_color,
               accion_nombre(color_accion(e.cfg_color, COLOR_ROJO)),
@@ -1413,7 +1416,7 @@ void Interfaz::dibujar(uint64_t now)
                           static_cast<unsigned>(n), static_cast<unsigned>(vel_nivel_pct(n)),
                           n == VEL_NIVEL_DEFECTO ? " (normal)" : "         ",
                           static_cast<unsigned>(vel_cmd(n)));
-            opcion(i, t, e.vel_nivel == n ? VERDE_T "  <- activa" NORM_T : nullptr);
+            opcion(i, t, e.vel_nivel == n ? ACTIVA_T : nullptr);
         }
         break;
     case Pantalla::Calibracion:
@@ -1428,7 +1431,7 @@ void Interfaz::dibujar(uint64_t now)
             uint8_t c = static_cast<uint8_t>(CMD_BIF_PRIMERO + i);
             char t[96];
             std::snprintf(t, sizeof t, "%-46s [0x%02X]", bif_nombre(c), c);
-            opcion(i, t, e.cfg_bif == c ? VERDE_T "  <- activa" NORM_T : nullptr);
+            opcion(i, t, e.cfg_bif == c ? ACTIVA_T : nullptr);
         }
         break;
     case Pantalla::ColRojo:
